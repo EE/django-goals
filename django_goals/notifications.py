@@ -1,20 +1,7 @@
 import uuid
 
 import psycopg
-from django.db import connection, connections
-from django.db.backends.utils import CursorWrapper
-
-
-def notify_goal_waiting_for_worker(cursor: CursorWrapper, goal_id: uuid.UUID) -> None:
-    """
-    Notify that the goal is waiting for a worker to pick it up.
-    """
-    cursor.execute("NOTIFY goal_waiting_for_worker, %s", [str(goal_id)])
-
-
-def listen_goal_waiting_for_worker() -> None:
-    with connection.cursor() as cursor:
-        cursor.execute("LISTEN goal_waiting_for_worker")
+from django.db import connections
 
 
 def notify_goal_progress(goal_id: uuid.UUID, state: str) -> None:

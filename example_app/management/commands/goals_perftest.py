@@ -1,9 +1,9 @@
 """
 Measure how fast workers get through a graph of goals, and what it costs the database.
 
-    ./manage.py goals_perftest butterfly 8 --worker threaded --threads 4
-    ./manage.py goals_perftest wide 3000 --worker threaded --processes 4 --threads 16 --handler-time 0.1
-    ./manage.py goals_perftest idle 10 --worker busy --processes 4
+    ./manage.py goals_perftest butterfly 8 --threads 4
+    ./manage.py goals_perftest wide 3000 --processes 4 --threads 16 --handler-time 0.1
+    ./manage.py goals_perftest idle 10 --processes 4
 
 Handlers do nothing, or sleep for --handler-time seconds, like waiting for a remote API.
 The idle scenario runs workers with no goals for `size` seconds.
@@ -11,7 +11,7 @@ The idle scenario runs workers with no goals for `size` seconds.
 Database cost is mostly in units that don't depend on hardware:
 statements, transactions (counted by their COMMIT, so not autocommit ones), WAL, buffer pages and rows.
 Server CPU does depend on it, and is measured only when the server runs on this machine.
-Per-statement numbers need the pg_stat_statements extension.
+Per-statement numbers need the pg_stat_statements extension, and planning time its track_planning = on.
 
 The graph is built and committed before workers start.
 Run it with no other goals waiting - the workers would pursue them too.
@@ -36,19 +36,25 @@ from django.db import connection, models, transaction
 from django.utils import timezone
 
 from django_goals.models import (
-    WAITING_STATES, AllDone, Goal, GoalDependency, GoalPickup, GoalProgress,
+    PROCESSING_STATES, AllDone, Goal, GoalDependency, GoalProgress, Handler,
     schedule,
 )
 
 
 APPLICATION_NAME = 'goals_perftest_worker'
-HANDLER = f'{__name__}.pursue'
+HANDLER = f'{__name__}.Sleep'
 
 
-def pursue(goal: Goal, seconds: float) -> AllDone:
-    if seconds:
-        time.sleep(seconds)
-    return AllDone()
+class Sleep(Handler):
+    def prepare(self, seconds: float) -> AllDone | None:
+        self.seconds = seconds
+        return None if seconds else AllDone()
+
+    def work(self) -> None:
+        time.sleep(self.seconds)
+
+    def finish(self) -> AllDone:
+        return AllDone()
 
 
 AddGoalT = Callable[..., Goal]
@@ -103,20 +109,19 @@ class Command(BaseCommand):
     def add_arguments(self, parser: ArgumentParser) -> None:
         parser.add_argument('scenario', choices=SCENARIOS)
         parser.add_argument('size', type=int)
-        parser.add_argument('--worker', choices=['busy', 'threaded'], default='busy')
         parser.add_argument('--processes', type=int, default=1)
-        parser.add_argument('--threads', type=int, default=1, help='Threads per threaded worker process')
+        parser.add_argument('--threads', type=int, default=1, help='Threads per process')
         parser.add_argument('--handler-time', type=float, default=0, help='Seconds each handler sleeps')
 
     def handle(
-        self, scenario: str, size: int, worker: str, processes: int, threads: int, handler_time: float,
+        self, scenario: str, size: int, processes: int, threads: int, handler_time: float,
         **options: object,
     ) -> None:
-        if Goal.objects.filter(state__in=WAITING_STATES).exists():
+        if Goal.objects.filter(state__in=PROCESSING_STATES).exists():
             raise CommandError('Some goals are waiting already. Workers would pursue them too.')
         # don't depend on dead rows left by earlier runs
         with connection.cursor() as cursor:
-            for model in (Goal, GoalDependency, GoalProgress, GoalPickup):
+            for model in (Goal, GoalDependency, GoalProgress):
                 cursor.execute(f'VACUUM ANALYZE {model._meta.db_table}')
 
         created_after = timezone.now()
@@ -131,11 +136,7 @@ class Command(BaseCommand):
             f'psycopg {psycopg.pq.__impl__} implementation',
         )
 
-        if worker == 'busy':
-            command = ['goals_busy_worker']
-            threads = 1
-        else:
-            command = ['goals_threaded_worker', '--threads', str(threads)]
+        command = ['goals_worker', '--threads', str(threads)]
         progress = GoalProgress.objects.filter(goal__in=goals)
         try:
             with monitor_activity() as activity, run_workers(command, processes) as workers:
@@ -148,7 +149,7 @@ class Command(BaseCommand):
                 before = {**get_counters(), **measure_cpu(workers, activity)}
                 progress_before = progress.count()
                 if goals_count:
-                    wait(lambda: not goals.filter(state__in=WAITING_STATES).exists(), workers)
+                    wait(lambda: not goals.filter(state__in=PROCESSING_STATES).exists(), workers)
                 else:
                     time.sleep(size)
                 cpu = measure_cpu(workers, activity)
@@ -157,7 +158,10 @@ class Command(BaseCommand):
             used = {key: value - before[key] for key, value in after.items()}
             statements, evicted = get_statements() if has_statements else ([], 0)
 
-            self.stdout.write(f'{worker} worker, {processes} process(es) x {threads} thread(s)')
+            self.stdout.write(
+                f'{processes} process(es) x {threads} thread(s), '
+                f'connections: {activity.max_connections} at most, {activity.average_connections:.1f} on average',
+            )
             if goals_count:
                 duration = self.report_goals(goals, levels, processes * threads, handler_time)
                 unit, per = 'goal', progress.count() - progress_before
@@ -283,6 +287,13 @@ class Activity:
     def __init__(self) -> None:
         self.waits: collections.Counter[str] = collections.Counter()
         self.pids: set[int] = set()  # server processes serving workers
+        self.samples = 0
+        self.connections = 0  # summed over samples
+        self.max_connections = 0
+
+    @property
+    def average_connections(self) -> float:
+        return self.connections / max(self.samples, 1)
 
 
 @contextmanager
@@ -302,7 +313,11 @@ def monitor_activity() -> Iterator[Activity]:
                         FROM pg_stat_activity
                         WHERE application_name = %s
                     """, [APPLICATION_NAME])
-                    for pid, state, wait_event_type, wait_event in cursor.fetchall():
+                    rows = cursor.fetchall()
+                    activity.samples += 1
+                    activity.connections += len(rows)
+                    activity.max_connections = max(activity.max_connections, len(rows))
+                    for pid, state, wait_event_type, wait_event in rows:
                         activity.pids.add(pid)
                         activity.waits[describe_wait(state, wait_event_type, wait_event)] += 1
         finally:

@@ -1,30 +1,20 @@
 import datetime
 import inspect
 import logging
-import threading
-import time
 import uuid
-from typing import Callable, Iterable, Optional, cast
+from abc import ABC, abstractmethod
+from contextvars import ContextVar
+from typing import Any, Callable, Iterable
 
 from django.conf import settings
-from django.db import connections, models, transaction
+from django.db import models, transaction
 from django.db.models.lookups import GreaterThan
 from django.utils import timezone
-from django.utils.module_loading import import_string
 from django.utils.translation import gettext_lazy as _
 
-from .limits import limit_memory, limit_time
-from .notifications import (
-    listen_goal_progress, notify_goal_progress, notify_goal_waiting_for_worker,
-)
-from .pickups import GoalPickup
-from .types import PursueGoalT, ScheduleGoalT
+from .middleware import middleware
+from .notifications import listen_goal_progress
 from .uuid7 import uuid7
-
-
-__all__ = (
-    'GoalPickup',
-)
 
 
 logger = logging.getLogger(__name__)
@@ -39,28 +29,28 @@ class GoalState(models.TextChoices):
     WAITING_FOR_PRECONDITIONS = 'waiting_for_preconditions'
     # Goal is ready to be pursued. We are waiting for a worker to pick it up
     WAITING_FOR_WORKER = 'waiting_for_worker'
+    # A worker reserved the goal and works on it, see GoalProgress
+    WORKING = 'working'
     # The goal has been achieved
     ACHIEVED = 'achieved'
     # Too many failed attempts when pursuing the goal
     GIVEN_UP = 'given_up'
     # Goal is waiting on a precondition that wont be achieved
     NOT_GOING_TO_HAPPEN_SOON = 'not_going_to_happen_soon'
-    # Many workers perished without a trace working on this goal
-    IT_IS_A_KILLER_TASK = 'it_is_a_killer_task'
 
 
 NOT_GOING_TO_HAPPEN_SOON_STATES = (
     GoalState.BLOCKED,
     GoalState.GIVEN_UP,
     GoalState.NOT_GOING_TO_HAPPEN_SOON,
-    GoalState.IT_IS_A_KILLER_TASK,
 )
 
 
-WAITING_STATES = (
+PROCESSING_STATES = (
     GoalState.WAITING_FOR_DATE,
     GoalState.WAITING_FOR_PRECONDITIONS,
     GoalState.WAITING_FOR_WORKER,
+    GoalState.WORKING,
 )
 
 
@@ -135,6 +125,7 @@ class Goal(models.Model):
 
     class Meta:
         ordering = ('-created_at',)
+        # They cover state and counters, so every change of these writes to indexes too (it's never a HOT update).
         indexes = [
             models.Index(
                 fields=['precondition_date'],
@@ -235,27 +226,41 @@ class GoalDependency(models.Model):
 class GoalProgress(models.Model):
     """
     GoalProgress represents a single attempt to achieve a goal.
+    As long as it's unfinished, the goal is reserved for the worker which made it.
     """
     id = models.UUIDField(primary_key=True, default=uuid7, editable=False)
     goal = models.ForeignKey(Goal, on_delete=models.CASCADE, related_name='progress')
-    success = models.BooleanField()
+    success = models.BooleanField(null=True, help_text=_('Empty when unfinished.'))
+    expires_at = models.DateTimeField(
+        null=True,
+        help_text=_('When the goal will be taken from the worker, if still unfinished.'),
+    )
     created_at = models.DateTimeField(default=timezone.now)
     time_taken = models.DurationField(null=True)
     message = models.CharField(max_length=200, blank=True)
 
     class Meta:
         ordering = ('goal', '-created_at')
+        constraints = [
+            models.UniqueConstraint(  # also for finding expired ones
+                fields=['goal'],
+                condition=models.Q(success=None),
+                name='goals_unfinished_progress',
+            ),
+        ]
 
 
 @transaction.atomic
 def block_goal(goal_id: uuid.UUID) -> Goal:
     """
     Mark the goal as blocked, so it will not be pursued.
+    A worker working on it loses its reservation, so its finish() will not be called.
     """
     goal = Goal.objects.select_for_update().get(id=goal_id)
-    if goal.state not in WAITING_STATES:
+    if goal.state not in PROCESSING_STATES:
         raise ValueError(f'Cannot block goal in state {goal.state}')
-    _mark_as_failed([goal_id], target_state=GoalState.BLOCKED)
+    goal.progress.filter(success__isnull=True).delete()
+    mark_as_failed([goal_id], target_state=GoalState.BLOCKED)
     return goal
 
 
@@ -268,13 +273,12 @@ def unblock_retry_goal(goal_id: uuid.UUID) -> Goal:
     if goal.state not in NOT_GOING_TO_HAPPEN_SOON_STATES:
         raise ValueError(f'Cannot unblock/retry goal in state {goal.state}')
     _mark_as_unfailed([goal_id])
-    GoalPickup.objects.filter(goal_id=goal_id).delete()
     return goal
 
 
-def _mark_as_failed(goal_ids: list[uuid.UUID], target_state: GoalState) -> None:
+def mark_as_failed(goal_ids: list[uuid.UUID], target_state: GoalState) -> None:
     """
-    All goal must be in waititng state.
+    All goals must be in PROCESSING_STATES, and not reserved, see block_goal().
     You must be in a transaction and have a lock on the goals.
     """
     assert target_state in NOT_GOING_TO_HAPPEN_SOON_STATES
@@ -340,45 +344,24 @@ def handle_waiting_for_date(now: datetime.datetime | None = None) -> int:
     """
     if now is None:
         now = timezone.now()
-    qs = Goal.objects.filter(
+    ids = _lock(Goal.objects.filter(
         state=GoalState.WAITING_FOR_DATE,
         precondition_date__lte=now,
-    ).select_for_update(
-        skip_locked=True,
-        no_key=True,
-    )
-    ids = list(qs.values_list('id', flat=True))
-    return Goal.objects.filter(
-        id__in=ids,
-    ).update(state=GoalState.WAITING_FOR_PRECONDITIONS)
+    ))
+    return Goal.objects.filter(id__in=ids).update(state=GoalState.WAITING_FOR_PRECONDITIONS)
 
 
 @transaction.atomic
-def handle_waiting_for_preconditions(goals_qs: Optional['models.QuerySet[Goal]'] = None) -> int:
+def handle_waiting_for_preconditions() -> int:
     """
     Transition goals that are waiting for precondition goals to be achieved
     and all (or any, depending on mode) preconditions are achieved.
     """
-    if goals_qs is None:
-        goals_qs = Goal.objects.all()
-    transitions_done = 0
-
-    new_waiting_for_worker_qs = goals_qs.filter(
+    ids = _lock(Goal.objects.filter(
         state=GoalState.WAITING_FOR_PRECONDITIONS,
         waiting_for_count__lte=0,
-    ).select_for_update(
-        no_key=True,
-        skip_locked=True,
-    ).values_list('id', flat=True)
-    new_waiting_for_worker = list(new_waiting_for_worker_qs)
-    if new_waiting_for_worker:
-        Goal.objects.filter(id__in=new_waiting_for_worker).update(state=GoalState.WAITING_FOR_WORKER)
-        with connections['default'].cursor() as cursor:
-            for goal_id in new_waiting_for_worker:
-                notify_goal_waiting_for_worker(cursor, goal_id)
-    transitions_done += len(new_waiting_for_worker)
-
-    return transitions_done
+    ))
+    return Goal.objects.filter(id__in=ids).update(state=GoalState.WAITING_FOR_WORKER)
 
 
 @transaction.atomic
@@ -386,22 +369,13 @@ def handle_waiting_for_failed_preconditions() -> int:
     """
     if a goal is waiting for preconditions that are failed, it's not going to happen soon
     """
-    goals_qs = Goal.objects.all()
-    transitions_done = 0
-
-    new_failed_qs = goals_qs.filter(
+    ids = _lock(Goal.objects.filter(
         state=GoalState.WAITING_FOR_PRECONDITIONS,
         precondition_failure_behavior=PreconditionFailureBehavior.BLOCK,
         waiting_for_failed_count__gt=0,
-    ).select_for_update(
-        no_key=True,
-        skip_locked=True,
-    ).values_list('id', flat=True)
-    new_failed = list(new_failed_qs)
-    _mark_as_failed(new_failed, target_state=GoalState.NOT_GOING_TO_HAPPEN_SOON)
-    transitions_done += len(new_failed)
-
-    return transitions_done
+    ))
+    mark_as_failed(ids, target_state=GoalState.NOT_GOING_TO_HAPPEN_SOON)
+    return len(ids)
 
 
 @transaction.atomic
@@ -409,16 +383,19 @@ def handle_unblocked_goals() -> int:
     """
     Transition goals that have no failed preconditions, yet are marked as not going to happen soon.
     """
-    qs = Goal.objects.filter(
+    ids = _lock(Goal.objects.filter(
         state=GoalState.NOT_GOING_TO_HAPPEN_SOON,
         waiting_for_failed_count__lte=0,
-    ).select_for_update(
-        skip_locked=True,
-        no_key=True,
-    )
-    ids = list(qs.values_list('id', flat=True))
+    ))
     _mark_as_unfailed(ids)
     return len(ids)
+
+
+def _lock(goals: 'models.QuerySet[Goal]') -> list[uuid.UUID]:
+    """
+    Lock goals to change their state. Those locked by others are left for a later call.
+    """
+    return list(goals.select_for_update(skip_locked=True, no_key=True).values_list('id', flat=True))
 
 
 @transaction.atomic
@@ -426,7 +403,7 @@ def handle_deadline_propagation(batch_size: int = 100) -> int:
     """
     Move deadlines of preconditions earlier, to the deadline of goals depending on them.
     Each call goes one level down the dependency graph.
-    Locked goals (like the ones being pursued) are left for a later call, so we never wait for them.
+    Locked goals (like the ones being saved) are left for a later call, so we never wait for them.
     """
     # goals with a moved deadline pass it to their dependencies
     goal_ids = list(Goal.objects.filter(
@@ -480,199 +457,8 @@ def _late_dependencies() -> 'models.QuerySet[GoalDependency]':
     )
 
 
-@transaction.atomic
-def handle_waiting_for_worker(
-    deadline_horizon: datetime.timedelta | None = None,
-    pickup_monitor: object | None = None,
-) -> GoalProgress | None:
-    """
-    Transition goals that are waiting for a worker to pick them up.
-    """
-    now = timezone.now()
-    # Get the first goal that is waiting for a worker
-    qs = Goal.objects.filter(state=GoalState.WAITING_FOR_WORKER).order_by(
-        'deadline',
-    )
-    if deadline_horizon is not None:
-        qs = qs.filter(deadline__lte=now + deadline_horizon)
-    goal = qs.select_for_update(
-        skip_locked=True,
-        no_key=True,
-    ).first()
-    if goal is None:
-        # nothing to do
-        return None
-
-    return _pursue_goal(goal, now, pickup_monitor=pickup_monitor)
-
-
-class FsckMiddleware:
-    def __init__(self, wrapped: PursueGoalT):
-        self.wrapped = wrapped
-
-    def __call__(
-        self,
-        goal: Goal,
-        now: datetime.datetime,
-        pickup_monitor: object | None = None,
-    ) -> GoalProgress | None:
-        if now < goal.precondition_date:
-            logger.warning('Precondition date bug in goal %s. Precondition date is in the future', goal.id)
-        if (
-            goal.preconditions_mode == PreconditionsMode.ALL and
-            goal.waiting_for_count != 0
-        ):
-            logger.warning('Waiting-for bug in goal %s. Expected 0, got %s', goal.id, goal.waiting_for_count)
-        if (
-            goal.preconditions_mode == PreconditionsMode.ANY and
-            goal.waiting_for_count > 0
-        ):
-            logger.warning('Waiting-for (ANY mode) bug in goal %s. Expected 0 or less, got %s', goal.id, goal.waiting_for_count)
-        if goal.waiting_for_failed_count < 0:
-            logger.warning('Waiting-for-failed bug in goal %s. Expected 0 or more, got %s', goal.id, goal.waiting_for_failed_count)
-        if (
-            goal.precondition_failure_behavior == PreconditionFailureBehavior.BLOCK and
-            goal.waiting_for_failed_count != 0
-        ):
-            logger.warning('Waiting-for-failed (BLOCK mode) bug in goal %s. Expected 0, got %s', goal.id, goal.waiting_for_failed_count)
-
-        return self.wrapped(goal, now, pickup_monitor=pickup_monitor)
-
-
-def _pursue_goal_core(goal: Goal, now: datetime.datetime, pickup_monitor: object | None = None) -> GoalProgress:
-    logger.info('Just about to pursue goal %s: %s', goal.id, goal.handler)
-    start_time = time.monotonic()
-    try:
-        ret = follow_instructions(goal)
-
-    except Exception:  # pylint: disable=broad-except
-        logger.exception('Goal %s failed', goal.id)
-        success = False
-        message = ''
-        failure_index = goal.progress.filter(success=False).count()
-        retry_delay = get_retry_delay(failure_index)
-        if retry_delay is None:
-            goal.state = GoalState.GIVEN_UP
-        else:
-            goal.state = GoalState.WAITING_FOR_DATE
-            goal.precondition_date = now + retry_delay
-
-    else:
-        if isinstance(ret, RetryMeLater):
-            logger.info('Goal %s needs to be retried later. Message: %s', goal.id, ret.message)
-            success = True
-            message = ret.message
-            goal.state = GoalState.WAITING_FOR_DATE
-            if ret.precondition_date is not None:
-                goal.precondition_date = max(goal.precondition_date, ret.precondition_date)
-            _add_precondition_goals(goal, ret.precondition_goals)
-
-        elif isinstance(ret, AllDone):
-            logger.info('Goal %s was achieved', goal.id)
-            success = True
-            message = ''
-            goal.state = GoalState.ACHIEVED
-
-        else:
-            logger.warning('Goal %s handler returned unknown value, which is ignored', goal.id)
-            success = True
-            message = ''
-            goal.state = GoalState.ACHIEVED
-
-    time_taken = time.monotonic() - start_time
-
-    # decrease waiting-for counter in dependent goals
-    if goal.state == GoalState.ACHIEVED:
-        Goal.objects.filter(
-            precondition_goals=goal,
-        ).update(
-            waiting_for_count=models.F('waiting_for_count') - 1,
-            waiting_for_not_achieved_count=models.F('waiting_for_not_achieved_count') - 1,
-        )
-
-    progress = goal.progress.create(
-        success=success,
-        created_at=now,
-        time_taken=datetime.timedelta(seconds=time_taken),
-        message=message,
-    )
-
-    # check max progress count
-    max_progress_count = getattr(settings, 'GOALS_MAX_PROGRESS_COUNT', 100)
-    if (
-        max_progress_count is not None and
-        goal.state != GoalState.ACHIEVED and
-        goal.progress.count() >= max_progress_count
-    ):
-        logger.warning('Goal %s reached max progress count, giving up', goal.id)
-        goal.state = GoalState.GIVEN_UP
-
-    # incrase waiting-for failed count in dependent goals
-    if goal.state == GoalState.GIVEN_UP:
-        # goal.state will be saved twice, but it's fine
-        _mark_as_failed([goal.id], target_state=GoalState.GIVEN_UP)
-
-    goal.save(update_fields=['state', 'precondition_date'])
-    notify_goal_progress(goal.id, goal.state)
-
-    return progress
-
-
-_pursue_goal: PursueGoalT = _pursue_goal_core
-for middleware_path in reversed(getattr(settings, 'GOALS_MIDDLEWARE', [
-    'django_goals.pickups.Middleware',
-    'django_goals.models.FsckMiddleware',
-])):
-    middleware = import_string(middleware_path)
-    _pursue_goal = middleware(_pursue_goal)
-
-
-class GoalsThreadLocal(threading.local):
-    def __init__(self) -> None:
-        self.current_goal: Optional[Goal] = None
-
-
-thread_local = GoalsThreadLocal()
-
-
-@limit_time()
-@limit_memory()
-# This is a savepoint that protects worker transaction so that we can always report progress.
-# Raw error in trnsaction would prevent from executing any queries inside it.
-@transaction.atomic
-def follow_instructions(goal: Goal) -> 'RetryMeLater | AllDone':
-    """
-    Call the handler function with instructions.
-    """
-    func_untyped = import_string(goal.handler)
-    func = cast(Callable[[Goal], RetryMeLater | AllDone], func_untyped)
-    instructions = goal.instructions
-    if instructions is None:
-        instructions = {}
-    assert thread_local.current_goal is None
-    thread_local.current_goal = goal
-    try:
-        return func(
-            goal,
-            *instructions.get('args', ()),
-            **instructions.get('kwargs', {}),
-        )
-    except RetryMeLaterException as e:
-        return RetryMeLater(**e.__dict__)
-    finally:
-        thread_local.current_goal = None
-
-
-def get_retry_delay(failure_index: int) -> datetime.timedelta | None:
-    """
-    Get the delay before retrying the goal.
-    failure_index is how many times the goal has failed (before this time). So first time this is called with 0.
-    """
-    current_failure_index = failure_index + 1
-    give_up_at = getattr(settings, 'GOALS_GIVE_UP_AT', 4)
-    if current_failure_index >= give_up_at:
-        return None
-    return datetime.timedelta(seconds=10 * 2 ** failure_index)
+# The goal whose handler is running
+current_goal: ContextVar[Goal | None] = ContextVar('current_goal', default=None)
 
 
 def remove_old_goals(now: datetime.datetime | None = None) -> int:
@@ -722,14 +508,60 @@ class RetryMeLaterException(RetryMeLater, Exception):
 
 
 class AllDone:
-    pass
+    """
+    The goal is achieved.
+    """
+    def __init__(self, message: str = '') -> None:
+        self.message = message
+
+
+type Outcome = AllDone | RetryMeLater
+
+
+class Handler(ABC):
+    """
+    A handler with something slow to do. An instance lives for a single attempt to achieve a goal,
+    so methods can pass anything between them in attributes. `progress` describes this attempt.
+
+    Handlers without slow parts can be functions, called like prepare().
+    """
+    # For work(), instead of GOALS_WORK_TIME_LIMIT_SECONDS. Can be also set by prepare().
+    work_time_limit: datetime.timedelta | None = None
+
+    def __init__(self, progress: GoalProgress) -> None:
+        self.progress = progress
+
+    @property
+    def goal(self) -> Goal:
+        return self.progress.goal
+
+    def prepare(self, *args: Any, **kwargs: Any) -> Outcome | None:
+        """
+        Runs in a transaction, with arguments given to schedule(). Read what the work needs.
+        Return an outcome if there is nothing to work on.
+        """
+
+    @abstractmethod
+    def work(self) -> None:
+        """
+        Runs outside of transactions, in another thread, without access to the database.
+        """
+
+    @abstractmethod
+    def finish(self) -> Outcome:
+        """
+        Runs in a transaction, which also moves the goal to its next state. Save results of the work.
+        """
+
+
+type AnyHandler = type[Handler] | Callable[..., Outcome]
 
 
 type JsonSerializable = str | int | float | bool | None | Iterable['JsonSerializable'] | dict[str, 'JsonSerializable']
 
 
 def schedule(
-    func: Callable[[Goal], AllDone | RetryMeLater] | str,
+    func: AnyHandler | str,
     args: Iterable[JsonSerializable] | None = None,
     kwargs: dict[str, JsonSerializable] | None = None,
     precondition_date: datetime.datetime | None = None,
@@ -743,7 +575,7 @@ def schedule(
     """
     Schedule a goal to be pursued.
 
-    ``func`` may be a callable, in which case its fully-qualified name is
+    ``func`` may be a function or a Handler class, in which case its fully-qualified name is
     derived automatically, or a string which is treated directly as the
     handler's fully-qualified name (``module.func_name``).
     """
@@ -781,8 +613,9 @@ def schedule(
             raise ValueError('Cannot determine module of the function')
         func_name = module.__name__ + '.' + func.__name__
 
-    if deadline is None and thread_local.current_goal is not None:
-        deadline = thread_local.current_goal.deadline
+    parent_goal = current_goal.get()
+    if deadline is None and parent_goal is not None:
+        deadline = parent_goal.deadline
     elif deadline is None:
         default_deadline_delta = datetime.timedelta(
             seconds=getattr(settings, 'GOALS_DEFAULT_DEADLINE_SECONDS', 7 * 24 * 60 * 60),
@@ -799,27 +632,13 @@ def schedule(
         precondition_failure_behavior=precondition_failure_behavior,
     )
 
-    return _schedule(goal, precondition_goals, listen=listen)
-
-
-def _schedule_core(goal: Goal, precondition_goals: Iterable[Goal] | None, listen: bool) -> Goal:
-    if listen:
-        listen_goal_progress(goal.id)
-
-    with transaction.atomic():
-        goal.save()
-        _add_precondition_goals(goal, precondition_goals)
-        if goal.state == GoalState.WAITING_FOR_WORKER:
-            with connections['default'].cursor() as cursor:
-                notify_goal_waiting_for_worker(cursor, goal.id)
-
+    with middleware('GOALS_SCHEDULE_MIDDLEWARE', goal):
+        if listen:
+            listen_goal_progress(goal.id)
+        with transaction.atomic():
+            goal.save()
+            add_precondition_goals(goal, precondition_goals)
     return goal
-
-
-_schedule: ScheduleGoalT = _schedule_core
-for middleware_path in reversed(getattr(settings, 'GOALS_SCHEDULE_MIDDLEWARE', [])):
-    middleware = import_string(middleware_path)
-    _schedule = middleware(_schedule)
 
 
 def get_waiting_for_count(goal: Goal, not_achieved_count: int, failed_count: int) -> int:
@@ -836,7 +655,11 @@ def get_waiting_for_count(goal: Goal, not_achieved_count: int, failed_count: int
     return count
 
 
-def _add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal] | None) -> None:
+def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal] | None, woken_up: bool = False) -> None:
+    """
+    Make the goal wait for precondition_goals.
+    woken_up means that one of preconditions it already has was achieved after the handler was called.
+    """
     if precondition_goals is None:
         # retry immediately
         goal.waiting_for_count = 0
@@ -879,6 +702,8 @@ def _add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal] | Non
     )
 
     if goal.preconditions_mode == PreconditionsMode.ANY:
+        if woken_up:
+            goal.waiting_for_count = 0
         # Detect the case where some precondition completed in the span between
         # handler checked the preconditions and we locked them.
         # We assume that precondition_goals contain the version checked by the handler.

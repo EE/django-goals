@@ -14,7 +14,6 @@ from django_object_actions import DjangoObjectActions, action  # type: ignore
 from .models import (
     Goal, GoalDependency, GoalProgress, block_goal, unblock_retry_goal,
 )
-from .pickups import GoalPickup
 
 
 class GoalDependencyInline(admin.TabularInline):  # type: ignore
@@ -76,20 +75,6 @@ class GoalProgressInline(admin.TabularInline):  # type: ignore
         return False
 
 
-class GoalPickupInline(admin.TabularInline):  # type: ignore
-    model = GoalPickup
-    extra = 0
-
-    def has_add_permission(self, request: HttpRequest, obj: GoalPickup) -> bool:  # type: ignore
-        return False
-
-    def has_change_permission(self, request: HttpRequest, obj: GoalPickup | None = None) -> bool:
-        return False
-
-    def has_delete_permission(self, request: HttpRequest, obj: GoalPickup | None = None) -> bool:
-        return False
-
-
 @admin.register(Goal)
 class GoalAdmin(DjangoObjectActions, admin.ModelAdmin):  # type: ignore
     list_display = (
@@ -121,7 +106,6 @@ class GoalAdmin(DjangoObjectActions, admin.ModelAdmin):  # type: ignore
     inlines = (
         GoalDependencyInline,
         GoalProgressInline,
-        GoalPickupInline,
     )
     change_actions = (
         'block',

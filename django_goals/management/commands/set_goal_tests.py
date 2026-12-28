@@ -6,7 +6,7 @@ from typing import Iterator
 import pytest
 from django.core.management import call_command
 
-from .goals_threaded_worker_tests import get_current_database_url
+from .goals_worker_tests import get_current_database_url
 
 
 @pytest.mark.django_db(transaction=True)
@@ -18,7 +18,7 @@ def test_no_smoke() -> None:
 @contextlib.contextmanager
 def worker_subprocess() -> Iterator[None]:
     with subprocess.Popen(
-        ['python', 'manage.py', 'goals_threaded_worker'],
+        ['python', 'manage.py', 'goals_worker'],
         env={
             **os.environ,
             'DATABASE_URL': get_current_database_url(),
