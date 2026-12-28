@@ -1,7 +1,7 @@
 from django.db import models
 
 from .models import (
-    NOT_GOING_TO_HAPPEN_SOON_STATES, WAITING_STATES, Goal, GoalState,
+    NOT_GOING_TO_HAPPEN_SOON_STATES, PROCESSING_STATES, Goal, GoalState,
 )
 
 
@@ -13,7 +13,7 @@ def is_goal_completed(goal: Goal | None) -> bool:
 
 
 def is_goal_processing(goal: Goal | None) -> bool:
-    return goal is not None and goal.state in WAITING_STATES
+    return goal is not None and goal.state in PROCESSING_STATES
 
 
 def is_goal_error(goal: Goal | None) -> bool:

@@ -12,9 +12,8 @@ from .models import (
     AllDone, Goal, GoalState, PreconditionFailureBehavior, PreconditionsMode,
     block_goal, handle_deadline_propagation, handle_unblocked_goals,
     handle_waiting_for_failed_preconditions, handle_waiting_for_preconditions,
-    handle_waiting_for_worker, schedule, unblock_retry_goal,
+    schedule, unblock_retry_goal,
 )
-from .pickups import GoalPickup
 
 
 @pytest.mark.django_db
@@ -119,17 +118,6 @@ def test_preconditions_fail_and_unblock_together() -> None:
     assert (other_goal.waiting_for_count, other_goal.waiting_for_failed_count) == (1, 0)
 
 
-@pytest.mark.django_db
-def test_handle_waiting_for_worker_killer_task(settings: object) -> None:
-    settings.GOALS_MAX_PICKUPS = 2  # type: ignore[attr-defined]
-    goal = GoalFactory.create(state=GoalState.WAITING_FOR_WORKER)
-    for _ in range(2):
-        GoalPickup.objects.create(goal=goal)
-    handle_waiting_for_worker()
-    goal.refresh_from_db()
-    assert goal.state == GoalState.IT_IS_A_KILLER_TASK
-
-
 def noop(goal: Goal) -> AllDone:  # pylint: disable=unused-argument
     return AllDone()
 
@@ -179,12 +167,12 @@ def test_schedule_updates_deadline() -> None:
 
 
 @pytest.mark.django_db(transaction=True)
-def test_deadline_propagation_does_not_wait_for_goal_being_pursued(pursued: Callable[[Goal], AbstractContextManager[None]]) -> None:
+def test_deadline_propagation_does_not_wait_for_locked_goal(locked: Callable[[Goal], AbstractContextManager[None]]) -> None:
     now = datetime.datetime(2024, 11, 6, 11, 41, 0, tzinfo=datetime.timezone.utc)
     sooner = now - datetime.timedelta(minutes=1)
     goal_a = GoalFactory.create(state=GoalState.WAITING_FOR_WORKER, deadline=now)
     goal_b = GoalFactory.create(deadline=now, precondition_goals=[goal_a])
-    with pursued(goal_a):
+    with locked(goal_a):
         schedule(noop, deadline=sooner, precondition_goals=[goal_b])
         propagate_deadlines()
 

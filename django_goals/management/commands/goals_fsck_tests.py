@@ -64,10 +64,10 @@ def test_goals_fsck_proceed_mode(goal: Goal) -> None:
 
 
 @pytest.mark.django_db(transaction=True)
-def test_goals_fsck_does_not_wait_for_preconditions(pursued: Callable[[Goal], AbstractContextManager[None]]) -> None:
+def test_goals_fsck_does_not_wait_for_preconditions(locked: Callable[[Goal], AbstractContextManager[None]]) -> None:
     precondition = GoalFactory.create()
     goal = GoalFactory.create(precondition_goals=[precondition])
-    with pursued(precondition):
+    with locked(precondition):
         call_command('goals_fsck')
     goal.refresh_from_db()
     assert goal.waiting_for_not_achieved_count == 1
