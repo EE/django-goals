@@ -43,12 +43,15 @@ Reproduced against 0.7.7. Goals are locked only in `prepare()` and `finish()` no
   but takes raw SQL, a statement per goal,
   and makes workers wait for transactions adding preconditions.
 
-- A hang in `prepare()`, `finish()` or a function stops the whole worker, and nothing notices,
+- A hang in `prepare()`, `finish()` or a function stops the whole worker,
   because the main thread is the one looking for overdue work.
+  Other workers take over its goals, except the hung one, locked by the open transaction.
   Another thread could watch it and end the process.
 
 ## Chores
 
+- `worker()` is long, and keeps its state in local variables.
+  A class with a method for each step of the loop would be easier to read.
 - `NOTIFY` with a goal id in its text rules out prepared statements,
   though Postgres spends more time planning our statements than executing them.
   It also adds a `pg_stat_statements` entry per goal.

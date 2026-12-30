@@ -20,7 +20,8 @@ from .models import (
     schedule,
 )
 from .pursuit import (
-    Attempt, handle_expired_reservation, lock_unfinished, reserve,
+    Attempt, handle_expired_reservations, lock_unfinished, renew_reservations,
+    reserve,
 )
 from .retries import exponential_backoff
 from .worker import Lane, ensure_connected, worker
@@ -665,10 +666,22 @@ class LongWork(Double):
 @pytest.mark.parametrize(('handler', 'minutes'), [(Double, 10), (LongWork, 60)])
 def test_work_time_limit(handler: type[Handler], minutes: int) -> None:
     schedule(handler)
-    start_working()
+    attempt = start_working()
+    assert attempt.overdue_at - time.monotonic() == pytest.approx(minutes * 60, abs=5)
+
+
+@pytest.mark.django_db
+def test_renew_reservations() -> None:
+    schedule(Double)
+    schedule(Double)
+    renewed, abandoned = start_working(), start_working()
     now = timezone.now()
-    assert handle_expired_reservation(now + datetime.timedelta(minutes=minutes - 1)) == 0
-    assert handle_expired_reservation(now + datetime.timedelta(minutes=minutes)) == 1
+    GoalProgress.objects.update(expires_at=now)
+    renew_reservations([renewed])
+    assert handle_expired_reservations(now) == 1
+    assert handle_expired_reservations(now + datetime.timedelta(seconds=59)) == 0
+    assert finish(renewed) is not None
+    assert finish(abandoned) is None
 
 
 @pytest.mark.django_db
@@ -676,7 +689,7 @@ def test_late_worker_does_not_finish() -> None:
     """ A worker which lost the goal can't finish it, even though another one works on it now. """
     goal = schedule(Double)
     attempt = start_working()
-    handle_expired_reservation(attempt.progress.created_at + datetime.timedelta(days=1))
+    handle_expired_reservations(attempt.progress.created_at + datetime.timedelta(days=1))
     Goal.objects.filter(id=goal.id).update(state=GoalState.WAITING_FOR_WORKER)
     later_attempt = start_working()
     assert finish(attempt) is None

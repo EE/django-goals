@@ -136,6 +136,44 @@ def test_hung_work_stops_worker(stop_timeout_seconds: float, expected_state: Goa
     assert not not_started.progress.exists()
 
 
+@pytest.mark.django_db
+@override_settings(GOALS_RESERVATION_SECONDS=0.3)
+def test_reservation_is_renewed_during_work() -> None:
+    """ However rarely the worker polls. """
+    goal = schedule(Slow)
+    worker(once=True, poll_seconds=10)
+    progress = goal.progress.get()
+    assert progress.success
+    assert progress.expires_at is not None
+    assert progress.expires_at > progress.created_at + datetime.timedelta(seconds=0.6)
+
+
+def slow_function(goal: Goal) -> AllDone:  # pylint: disable=unused-argument
+    time.sleep(0.5)
+    return AllDone()
+
+
+@pytest.mark.django_db
+@override_settings(GOALS_RESERVATION_SECONDS=0.3)
+def test_slow_transaction_does_not_take_own_goals() -> None:
+    working = schedule(Slow)
+    schedule(slow_function)
+    worker(lanes=[Lane(2)], once=True, poll_seconds=0.05)
+    assert working.progress.get().success
+
+
+@pytest.mark.django_db
+def test_all_goals_of_dead_worker_are_taken_at_once() -> None:
+    for _ in range(3):
+        GoalProgressFactory.create(
+            goal=GoalFactory.create(state=GoalState.WORKING),
+            success=None,
+            expires_at=timezone.now(),
+        )
+    assert handle_transitions() == 3
+    assert not Goal.objects.filter(state=GoalState.WORKING).exists()
+
+
 @pytest.mark.django_db(transaction=True)
 def test_ensure_connected() -> None:
     other_connection = connection.copy(alias='other')

@@ -227,7 +227,7 @@ Threads are cheap when work waits. To use more CPU cores, or when transactions t
 
 A transaction waiting for a lock stops the whole process. Setting `lock_timeout` in PostgreSQL limits that.
 
-On `SIGTERM` the worker finishes goals it works on and exits. If it's killed before that, these goals wait until their reservations expire and count a failed attempt. When your hosting kills processes soon after `SIGTERM`, use for example `--stop-timeout-seconds 20`: goals which are still being worked on after that time are given back, so other workers start them over at once, and it's not a failure. A slow function can't be given back, because the main thread is busy with it.
+On `SIGTERM` the worker finishes goals it works on and exits. If it's killed before that, other workers take these goals over within about a minute (see `GOALS_RESERVATION_SECONDS`), and it counts as a failed attempt. When your hosting kills processes soon after `SIGTERM`, use for example `--stop-timeout-seconds 20`: goals which are still being worked on after that time are given back, so other workers start them over at once, and it's not a failure. A slow function can't be given back, because the main thread is busy with it.
 
 Run workers under something that starts them again, like Kubernetes or systemd with `Restart=on-failure`. When `work()` exceeds its time limit, it probably hangs, and a thread can't be killed. So the worker logs an error, stops as after `SIGTERM`, without waiting for that work, and exits with an error code. This doesn't help when `prepare()`, `finish()` or a function hangs, because they run in the main thread.
 
@@ -282,7 +282,9 @@ There are also management commands for operations work:
 
 ### Settings
 
-`GOALS_WORK_TIME_LIMIT_SECONDS` - How long a worker may work on a goal. After that the goal is taken from it, which counts as a failed attempt, and the worker exits. It's also how long goals of a crashed worker wait, so set it higher than your handlers need, but not much. Slow ones can have a `work_time_limit` attribute (a `timedelta`) for `work()`, also set by `prepare()`, when it depends on the goal. Default is `600` (10 minutes).
+`GOALS_WORK_TIME_LIMIT_SECONDS` - How long `work()` may take. After that it counts as a failed attempt, and the worker exits. Slow handlers can have a `work_time_limit` attribute (a `timedelta`), also set by `prepare()`, when it depends on the goal. Default is `600` (10 minutes).
+
+`GOALS_RESERVATION_SECONDS` - How long goals of a worker that died wait before other workers take them over. A living worker renews them every quarter of that time, between transactions. So set it much higher than your slowest `prepare()`, `finish()` or function takes: a worker busy with one for longer loses other goals it works on, and their work is repeated. The same happens when it can't reach the database for that long. Use the same value for all workers. Default is `60`.
 
 `GOALS_TRANSACTION_WARNING_SECONDS` - Log a warning when `prepare()`, `finish()` or a function takes longer. Default is `1`.
 
@@ -327,6 +329,6 @@ A single task/goal can be executed in many "pieces". For example, the handler fu
 
 We use Django ORM to store state. No other component is required, like a Redis queue or something. This is for simplicity of deployment.
 
-We rely on short transactions to distribute goals across workers. A reservation expires, so nothing has to watch over workers.
+We rely on short transactions to distribute goals across workers. A reservation expires unless its worker renews it, so nothing has to watch over workers.
 
 The system is intended to be simple in terms of code. We try to focus on narrow and simple (yet powerful) functionality and export out-of-scope concerns to other components. For example, we are not implementing worker reincarnation strategy or error reporting.

@@ -15,7 +15,7 @@ from django_goals.models import (
     AllDone, AnyHandler, Goal, GoalProgress, GoalState, Handler, Outcome,
     RetryMeLater, schedule,
 )
-from django_goals.pursuit import handle_expired_reservation
+from django_goals.pursuit import handle_expired_reservations
 
 
 def achieve(goal: Goal) -> AllDone:
@@ -93,8 +93,8 @@ def test_goal_killing_workers_is_given_up(settings: object, handler: AnyHandler)
     expires_at = progress.expires_at
     assert expires_at is not None
 
-    assert handle_expired_reservation(expires_at - timedelta(seconds=1)) == 0
-    assert handle_expired_reservation(expires_at) == 1
+    assert handle_expired_reservations(expires_at - timedelta(seconds=1)) == 0
+    assert handle_expired_reservations(expires_at) == 1
     goal.refresh_from_db()
     assert goal.state == GoalState.GIVEN_UP
     assert not goal.progress.get().success
