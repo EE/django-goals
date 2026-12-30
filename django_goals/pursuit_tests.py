@@ -14,8 +14,8 @@ from django.utils import timezone
 
 from .factories import GoalFactory
 from .models import (
-    AllDone, AnyHandler, Goal, GoalProgress, GoalState, Handler, Outcome,
-    PreconditionFailureBehavior, PreconditionsMode, RetryMeLater,
+    AllDone, AnyHandler, Failed, Goal, GoalProgress, GoalState, Handler,
+    Outcome, PreconditionFailureBehavior, PreconditionsMode, RetryMeLater,
     RetryMeLaterException, block_goal, handle_waiting_for_preconditions,
     schedule,
 )
@@ -383,7 +383,6 @@ class Double(Handler):
         assert Goal.objects.get(id=self.goal.id) == self.goal
         assert self.goal.progress.get(success__isnull=True) == self.progress
         self.number = number
-        GoalFactory.create(state=GoalState.BLOCKED, handler='prepared')
         return None
 
     def work(self) -> None:
@@ -410,7 +409,7 @@ def test_handler_class(real_transactions: bool) -> None:
     goal.refresh_from_db()
     assert goal.state == GoalState.ACHIEVED
     assert goal.progress.get().message == 'done'
-    assert get_written(goal) == {'prepared', 'finished 42'}
+    assert get_written(goal) == {'finished 42'}
 
 
 class NothingToDo(Double):
@@ -445,10 +444,16 @@ def test_early_and_retry_outcomes(handler: type[Handler], expected_message: str)
     assert progress.message == expected_message
 
 
-class FailInPrepare(Double):
+class WriteInPrepare(Double):
     def prepare(self, number: int = 1) -> Outcome | None:
-        super().prepare(number)
-        raise Exception('Too bad')
+        schedule('other', blocked=True)
+        return super().prepare(number)
+
+
+class LockInPrepare(Double):
+    def prepare(self, number: int = 1) -> Outcome | None:
+        Goal.objects.select_for_update().get(id=self.goal.id)
+        return super().prepare(number)
 
 
 class FailInWork(Double):
@@ -485,34 +490,47 @@ class NoOutcome(Double):
 
 
 class NoFinish(Handler):
-    def prepare(self) -> None:
-        GoalFactory.create(state=GoalState.BLOCKED, handler='prepared')
-
     def work(self) -> None:
         pass
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(('handler', 'expected_error', 'expected_written'), [
-    (NoFinish, "abstract method 'finish'", set()),  # before doing the work
-    (FailInPrepare, 'Too bad', set()),
-    (FailInWork, 'Too bad', {'prepared'}),
-    (FailInFinish, 'Too bad', {'prepared'}),
-    (DatabaseInWork, 'used the database', {'prepared'}),
-    (ResultOfPrepare, 'must return AllDone()', set()),
-    (ResultOfWork, 'Keep it in an attribute', {'prepared'}),
-    (NoOutcome, 'must return AllDone()', {'prepared'}),
+@pytest.mark.parametrize(('handler', 'expected_error'), [
+    (NoFinish, "abstract method 'finish'"),  # before doing the work
+    (WriteInPrepare, 'cannot execute INSERT in a read-only transaction'),
+    (LockInPrepare, 'cannot execute SELECT FOR UPDATE in a read-only transaction'),
+    (FailInWork, 'Too bad'),
+    (FailInFinish, 'Too bad'),
+    (DatabaseInWork, 'used the database'),
+    (ResultOfPrepare, 'must return AllDone()'),
+    (ResultOfWork, 'Keep it in an attribute'),
+    (NoOutcome, 'must return AllDone()'),
 ])
-def test_failures(
-    handler: type[Handler], expected_error: str, expected_written: set[str], caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_failures(handler: type[Handler], expected_error: str, caplog: pytest.LogCaptureFixture) -> None:
     goal = schedule(handler)
     worker(max_progress_count=1)
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
     assert not goal.progress.get().success
-    assert get_written(goal) == expected_written
+    assert get_written(goal) == set()
     assert expected_error in caplog.text
+
+
+class SaveFailure(Double):
+    def finish(self) -> Outcome:
+        super().finish()
+        return Failed(message='Too bad')
+
+
+@pytest.mark.django_db
+def test_failed_outcome() -> None:
+    """ It's a failure, but unlike after an exception, what the handler wrote is saved. """
+    goal = schedule(SaveFailure)
+    worker(max_progress_count=1)
+    progress = goal.progress.get()
+    assert progress.success is False
+    assert progress.message == 'Too bad'
+    assert get_written(goal) == {'finished 2'}
 
 
 class Meet(Handler):
@@ -624,7 +642,6 @@ def test_goal_blocked_before_prepare() -> None:
     assert not attempt.prepare()
     assert attempt.progress.success is None
     assert not goal.progress.exists()
-    assert get_written(goal) == set()
 
 
 @pytest.mark.django_db
@@ -636,7 +653,7 @@ def test_goal_blocked_during_work(caplog: pytest.LogCaptureFixture) -> None:
     goal.refresh_from_db()
     assert goal.state == GoalState.BLOCKED
     assert not goal.progress.exists()
-    assert get_written(goal) == {'prepared'}
+    assert get_written(goal) == set()
     assert 'was taken from us' in caplog.text
 
 
@@ -806,7 +823,7 @@ def test_connection_lost_during_work(failures: int) -> None:
         worker(max_progress_count=1)
     goal.refresh_from_db()
     assert goal.state == GoalState.ACHIEVED
-    assert get_written(goal) == {'prepared', 'finished 2'}
+    assert get_written(goal) == {'finished 2'}
 
 
 @pytest.mark.django_db

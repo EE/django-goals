@@ -13,9 +13,9 @@ Managed databases allow few connections, so they ran out long before anything el
 ## The mechanism
 
     transaction:      reserve the goal
-    transaction:      still ours?   prepare()   next state
-    no transaction:                 work()
-    transaction:      still ours?   finish()    next state
+    transaction:      still ours?   prepare()   next state      reads
+    no transaction:                 work()                      doesn't use the database
+    transaction:      still ours?   finish()    next state      writes
 
 - Transactions run in the main thread of a worker, on its only connection.
 - `work()` runs in an executor, without access to the database.
@@ -26,9 +26,9 @@ because there is no other place where a connection could be used.
 
 `prepare()` and `finish()` are called by the same code. A step that gives an outcome or raises ends the attempt.
 Otherwise the goal just stays reserved, and the attempt goes on.
-A function is a handler with only the first step.
+A function is a handler with only the last step.
 
-A failure is saved like an outcome, by the same transaction, only with nothing from the handler.
+An exception is saved as `Failed()`, in a new transaction, because the one of the step was rolled back.
 
 ## Reservations
 
@@ -49,6 +49,15 @@ Reserving in the transaction of `prepare()` would save one transaction.
 But then a goal that crashes the process would leave no trace.
 It would be picked again at once, crash another worker, and stop the whole queue.
 
+## Why `prepare()` is read-only
+
+What it wrote would stay committed when the handler fails later, and nobody would clean it up.
+Its row locks would end before the work starts, protecting nothing.
+So what a handler writes is atomic with the state of the goal, unless it opens its own connection.
+
+It can still give an outcome, because that's a decision based on what it read, and saving it is up to us.
+That's also why it's only a read-only savepoint: we write in the same transaction.
+
 ## Why a class
 
 Code in methods called by a framework doesn't claim to know where the transaction starts and ends.
@@ -65,7 +74,8 @@ A handler that needs more steps should be a few goals, or save its progress and 
 
 ## Limitations
 
-- Only `finish()` is atomic with the state of the goal. What `prepare()` wrote stays committed when the handler fails later.
+- When `prepare()` finds out that something must be written instead of working, like scheduling other goals,
+  the handler has to get through `work()` to do it in `finish()`.
 - Work can be repeated, if a worker dies or loses its connection before `finish()` commits.
   That was so with one transaction too, since a rollback doesn't undo a call to an API.
 - A dead worker is noticed only when its reservation expires.

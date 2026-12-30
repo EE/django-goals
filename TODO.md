@@ -25,6 +25,9 @@ Reproduced against 0.7.7. Goals are locked only in `prepare()` and `finish()` no
 - `waiting_for_count` means both how many preconditions are left and whether one woke the goal up,
   so an attempt has to compare it with the one from the reservation.
   A separate `woken_up` field would be simpler to follow, but needs a migration.
+- Returning from a handler saves what it wrote, and raising rolls it back,
+  except `RetryMeLaterException`, which saves. Removing it would leave a rule without exceptions,
+  but it's a public API.
 - Retrying a `GIVEN_UP` goal allows a single attempt, because old failures still count.
 - ANY mode with BLOCK, one precondition achieved and another one failed:
   the goal is blocked or pursued depending on which transition runs first,

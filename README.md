@@ -69,7 +69,7 @@ class Summarize(Handler):
         return AllDone()
 ```
 
-- `prepare()` gets arguments of `schedule()`, and reads what the work needs. It runs in a transaction.
+- `prepare()` gets arguments of `schedule()`, and reads what the work needs. It runs in a read-only transaction.
 - `work()` is for anything slow, like a remote API or long computations. It runs outside of transactions, in a thread where the database can't be used.
 - `finish()` saves results. It runs in another transaction, which also moves the goal to its next state.
 
@@ -77,7 +77,9 @@ These transactions are larger than the methods: Django Goals adds its own bookke
 
 An instance lives for a single attempt, so pass anything between methods in attributes. The goal is in `self.goal`, and `self.progress` is the `GoalProgress` of this attempt. Previous ones are in `self.goal.progress`.
 
-If there is nothing to work on, `prepare()` can return an outcome, and the attempt ends there. A handler which never has anything slow to do can be a function:
+If there is nothing to work on, `prepare()` can return an outcome, and the attempt ends there. Whatever is to be written, also by `schedule()`, belongs to `finish()`.
+
+A handler which never has anything slow to do can be a function. It's like `finish()` alone, but gets the arguments:
 
 ```python
 def publish(goal, document_id):
@@ -100,9 +102,26 @@ The handler signals the outcome by its return value:
 
 - `AllDone(message=...)` - the goal is achieved.
 - `RetryMeLater(precondition_date=..., precondition_goals=..., message=...)` - call the handler again later, optionally after a date and/or after other goals are achieved. This is not a failure - think of it as a process yielding control. When returning is inconvenient, you can equivalently `raise RetryMeLaterException(...)`.
+- `Failed(message=...)` - the attempt failed and will be retried, but what the method wrote is saved. Use it to keep a trace of the failure, like an error to show to users. Unlike an exception, it isn't logged as an error.
 - Raising an exception, or returning anything else - the attempt failed and will be retried (see [Monitoring and Managing Goals](#monitoring-and-managing-goals)).
 
-If a method raises, its transaction is rolled back. What `prepare()` wrote stays when a later method fails.
+Returning saves what the method wrote, and raising rolls it back (except `RetryMeLaterException`, which is a way of returning). `finish()` isn't called when `work()` raises, so catch errors you want to react to:
+
+```python
+    def work(self):
+        self.error = None
+        try:
+            self.summary = remote_api.summarize(self.document.text)
+        except remote_api.Error as e:
+            self.error = str(e)
+
+    def finish(self):
+        if self.error is not None:
+            self.document.error = self.error
+            self.document.save(update_fields=['error'])
+            return Failed(self.error)
+        ...
+```
 
 A handler may be called multiple times for the same goal, also after its work was done. So check the current state and decide what remains to be done, and pass idempotency keys to APIs that support them (`goal.id` is a good one, `progress.id` is not, because it's different in every attempt).
 
@@ -115,6 +134,7 @@ Mistakes are reported:
 | Mistake | What happens |
 |---|---|
 | Using the database in `work()`, also by a lazy relation or queryset | the attempt fails |
+| Writing to the database or locking rows in `prepare()`, also by `schedule()` | the attempt fails |
 | Returning something from `work()` instead of keeping it in an attribute | the attempt fails |
 | Forgetting to return the outcome | the attempt fails |
 | A handler class without `work()` or `finish()` | the attempt fails before any work |

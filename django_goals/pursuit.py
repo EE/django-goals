@@ -1,11 +1,11 @@
 """
 An attempt to achieve a goal is a reservation and three steps:
 
-1. Handler.prepare() in a transaction,
-2. Handler.work() outside of transactions,
-3. Handler.finish() in a transaction.
+1. Handler.prepare() reads, in a transaction,
+2. Handler.work() does slow things, without the database,
+3. Handler.finish() writes, in a transaction.
 
-An attempt ends with the first step that gives an outcome or raises. Functions have only the first one.
+An attempt ends with the first step that gives an outcome or raises. Functions are only the last one.
 
 A reservation is an unfinished GoalProgress, and a promise to finish it in time.
 Both transactions check that it's still there, and move the goal to its next state when the attempt ends.
@@ -21,13 +21,13 @@ from functools import partial
 from typing import Callable, Iterator, NoReturn, cast
 
 from django.conf import settings
-from django.db import connections, models, transaction
+from django.db import connection, connections, models, transaction
 from django.utils import timezone
 from django.utils.module_loading import import_string
 
 from .middleware import middleware
 from .models import (
-    AllDone, Goal, GoalProgress, GoalState, Handler, Outcome,
+    AllDone, Failed, Goal, GoalProgress, GoalState, Handler, Outcome,
     PreconditionFailureBehavior, PreconditionsMode, RetryMeLater,
     RetryMeLaterException, add_precondition_goals, current_goal,
     mark_as_failed,
@@ -42,14 +42,6 @@ class Misuse(Exception):
     """
     A handler does something it should not do.
     """
-
-
-class Failed:
-    """
-    What an attempt ends with when it doesn't give an outcome.
-    """
-    def __init__(self, message: str = '') -> None:
-        self.message = message
 
 
 # durable, because a reservation protects nothing until it's committed
@@ -95,15 +87,17 @@ class Attempt:
             handler = import_string(goal.handler)
             instructions = goal.instructions or {}
             args, kwargs = instructions.get('args', ()), instructions.get('kwargs', {})
-            if isinstance(handler, type) and issubclass(handler, Handler):
-                self.handler = handler(progress)
+            if not (isinstance(handler, type) and issubclass(handler, Handler)):
+                # There is nothing to prepare for, so it's already the last step.
+                function = cast(Callable[..., Outcome], handler)
+                return require_outcome(goal, function(goal, *args, **kwargs))
+            self.handler = handler(progress)
+            with read_only():
                 outcome = self.handler.prepare(*args, **kwargs)
-                if self.handler.work_time_limit is not None:
-                    progress.expires_at = timezone.now() + self.handler.work_time_limit
-                    progress.save(update_fields=['expires_at'])
-                return outcome
-            function = cast(Callable[..., Outcome], handler)
-            return require_outcome(goal, function(goal, *args, **kwargs))
+            if self.handler.work_time_limit is not None:
+                progress.expires_at = timezone.now() + self.handler.work_time_limit
+                progress.save(update_fields=['expires_at'])
+            return outcome
 
         logger.info('Just about to pursue goal %s: %s', self.progress.goal.id, self.progress.goal.handler)
         return self._step(call_prepare)
@@ -151,7 +145,7 @@ class Attempt:
         return go_on
 
     @transaction.atomic(durable=True)
-    def _transaction(self, method: Callable[[GoalProgress], Outcome | Failed | None]) -> bool:
+    def _transaction(self, method: Callable[[GoalProgress], Outcome | None]) -> bool:
         progress = lock_unfinished(GoalProgress.objects.filter(id=self.progress.id))
         if progress is None:
             logger.error(
@@ -198,9 +192,20 @@ def get_outcome(method: Callable[[GoalProgress], Outcome | None], progress: Goal
 
 
 def require_outcome(goal: Goal, outcome: object) -> Outcome:
-    if not isinstance(outcome, (AllDone, RetryMeLater)):
-        raise Misuse(f'Handler {goal.handler} must return AllDone() or RetryMeLater(), not {outcome!r}')
+    if not isinstance(outcome, (AllDone, RetryMeLater, Failed)):
+        raise Misuse(f'Handler {goal.handler} must return AllDone(), RetryMeLater() or Failed(), not {outcome!r}')
     return outcome
+
+
+@contextlib.contextmanager
+def read_only() -> Iterator[None]:
+    """
+    Make Postgres refuse writes and row locks in a part of a transaction.
+    """
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute('SET TRANSACTION READ ONLY')  # until the end of the savepoint
+        yield
 
 
 def run_work(handler: Handler) -> Handler:
@@ -208,8 +213,8 @@ def run_work(handler: Handler) -> Handler:
     Runs in the executor. Returns the handler, because in another process it's a copy.
     """
     # Connections belong to threads, so these are not the ones used by the worker.
-    for connection in connections.all():
-        setattr(connection, 'connect', refuse_to_connect)
+    for any_connection in connections.all():
+        setattr(any_connection, 'connect', refuse_to_connect)
     current_goal.set(handler.goal)
     result: object = handler.work()
     if result is not None:
@@ -256,7 +261,7 @@ def check_consistency(goal: Goal) -> None:
         logger.warning('Waiting-for-failed (BLOCK mode) bug in goal %s. Expected 0, got %s', goal.id, goal.waiting_for_failed_count)
 
 
-def conclude(progress: GoalProgress, outcome: Outcome | Failed) -> None:
+def conclude(progress: GoalProgress, outcome: Outcome) -> None:
     """
     Finish an attempt and move the goal to its next state.
     You must be in a transaction and have a lock on the goal.
@@ -276,6 +281,7 @@ def conclude(progress: GoalProgress, outcome: Outcome | Failed) -> None:
         if outcome.precondition_date is not None:
             goal.precondition_date = max(goal.precondition_date, outcome.precondition_date)
     else:
+        logger.info('Attempt to achieve goal %s failed. Message: %s', goal.id, outcome.message)
         retry_strategy = import_string(getattr(
             settings, 'GOALS_RETRY_STRATEGY', 'django_goals.retries.exponential_backoff',
         ))
