@@ -19,7 +19,7 @@ Managed databases allow few connections, so they ran out long before anything el
 
 - Transactions run in the main thread of a worker, on its only connection.
 - `work()` runs in an executor, without access to the database.
-- If the database becomes unavailable during work, results wait for it.
+- If the database becomes unavailable during work, results wait for it, as long as the reservation lasts.
 
 So a worker process needs one connection however many goals it pursues,
 because there is no other place where a connection could be used.
@@ -35,11 +35,16 @@ An exception is saved as `Failed()`, in a new transaction, because the one of th
 A `GoalProgress` is created when an attempt starts, and finished when it ends.
 **An unfinished progress is the reservation.** It tells whose the goal is and since when.
 The database allows only one for a goal.
-It expires at a time set in advance, not renewed by the worker, so a hung handler can't keep a goal forever.
+It expires soon, unless the main thread of the worker keeps renewing it between other transactions.
+So others quickly take over goals of a worker which died, hangs or lost its connection.
+An advisory lock would be released as soon as the worker dies,
+but also when its connection breaks, and it doesn't work with transaction pooling.
 
-A worker that lost its goal (too slow, or somebody blocked it) can't finish it,
+Hung work doesn't stop the main thread, so the worker has to measure its time, and fail the attempt when it's overdue.
+
+A worker that lost its goal (it didn't renew the reservation, or somebody blocked the goal) can't finish it,
 because its progress is already finished or deleted.
-A goal which wasn't finished in time counts a failed attempt, whatever the reason.
+An expired reservation counts as a failed attempt, like overdue work.
 
 That protects the goal, but not the worker: a thread can't be killed, so hung work would occupy it forever.
 Only ending the process frees it. So the worker stops itself the same way as when it's told to,
@@ -78,7 +83,7 @@ A handler that needs more steps should be a few goals, or save its progress and 
   the handler has to get through `work()` to do it in `finish()`.
 - Work can be repeated, if a worker dies or loses its connection before `finish()` commits.
   That was so with one transaction too, since a rollback doesn't undo a call to an API.
-- A dead worker is noticed only when its reservation expires.
+- A transaction longer than a reservation makes the worker lose other goals it works on.
 - Data read in `prepare()` can be stale in `finish()`.
 - A slow transaction, or one waiting for a lock, stops the whole process. Other processes go on.
 

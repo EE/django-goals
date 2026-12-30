@@ -7,9 +7,9 @@ An attempt to achieve a goal is a reservation and three steps:
 
 An attempt ends with the first step that gives an outcome or raises. Functions are only the last one.
 
-A reservation is an unfinished GoalProgress, and a promise to finish it in time.
+A reservation is an unfinished GoalProgress. It expires soon, unless the worker keeps renewing it.
 Both transactions check that it's still there, and move the goal to its next state when the attempt ends.
-Goals of workers that broke the promise are taken back by handle_expired_reservation().
+Goals of workers that stopped renewing are taken back by handle_expired_reservations().
 """
 import contextlib
 import datetime
@@ -18,7 +18,7 @@ import time
 from concurrent.futures import Executor, Future
 from contextvars import copy_context
 from functools import partial
-from typing import Callable, Iterator, NoReturn, cast
+from typing import Callable, Iterable, Iterator, NoReturn, cast
 
 from django.conf import settings
 from django.db import connection, connections, models, transaction
@@ -60,8 +60,21 @@ def reserve(deadline_horizon: datetime.timedelta | None = None) -> GoalProgress 
     check_consistency(goal)
     goal.state = GoalState.WORKING
     goal.save(update_fields=['state'])
-    time_limit = datetime.timedelta(seconds=getattr(settings, 'GOALS_WORK_TIME_LIMIT_SECONDS', 10 * 60))
-    return goal.progress.create(success=None, expires_at=now + time_limit)
+    return goal.progress.create(success=None, expires_at=now + get_reservation_time())
+
+
+def renew_reservations(attempts: 'Iterable[Attempt]') -> None:
+    """
+    Also those that expired, if nobody took the goal yet.
+    """
+    GoalProgress.objects.filter(
+        id__in=[attempt.progress.id for attempt in attempts],
+        success__isnull=True,
+    ).update(expires_at=timezone.now() + get_reservation_time())
+
+
+def get_reservation_time() -> datetime.timedelta:
+    return datetime.timedelta(seconds=getattr(settings, 'GOALS_RESERVATION_SECONDS', 60))
 
 
 class Attempt:
@@ -94,9 +107,10 @@ class Attempt:
             self.handler = handler(progress)
             with read_only():
                 outcome = self.handler.prepare(*args, **kwargs)
-            if self.handler.work_time_limit is not None:
-                progress.expires_at = timezone.now() + self.handler.work_time_limit
-                progress.save(update_fields=['expires_at'])
+            time_limit = self.handler.work_time_limit
+            if time_limit is None:
+                time_limit = datetime.timedelta(seconds=getattr(settings, 'GOALS_WORK_TIME_LIMIT_SECONDS', 10 * 60))
+            self.overdue_at = time.monotonic() + time_limit.total_seconds()
             return outcome
 
         logger.info('Just about to pursue goal %s: %s', self.progress.goal.id, self.progress.goal.handler)
@@ -107,8 +121,7 @@ class Attempt:
         return self.context.run(executor.submit, run_work, self.handler)
 
     def is_overdue(self) -> bool:
-        expires_at = self.handler.progress.expires_at
-        return expires_at is not None and expires_at <= timezone.now()
+        return time.monotonic() >= self.overdue_at
 
     def finish(self, work: Future[Handler]) -> None:
         """
@@ -150,7 +163,7 @@ class Attempt:
         if progress is None:
             logger.error(
                 'Goal %s (%s) was taken from us, so its result is lost. '
-                'Either it was blocked, deleted or given back, or it took too long.',
+                'Either it was blocked, deleted or given back, or its reservation expired.',
                 self.progress.goal.id, self.progress.goal.handler,
             )
             return False
@@ -316,21 +329,28 @@ def conclude(progress: GoalProgress, outcome: Outcome) -> None:
     notify_goal_progress(goal.id, goal.state)
 
 
-@transaction.atomic
-def handle_expired_reservation(now: datetime.datetime | None = None) -> int:
+def handle_expired_reservations(now: datetime.datetime | None = None, batch_size: int = 100) -> int:
     """
-    Take a goal back from a worker that died or works for too long. It counts as a failure,
+    Take goals back from workers that died or hang. It counts as a failure,
     so goals that kill workers are given up like any others.
-    One at a time, not to hold locks of many goals.
     """
     if now is None:
         now = timezone.now()
+    count = 0
+    while count < batch_size and _handle_expired_reservation(now):
+        count += 1
+    return count
+
+
+# one at a time, not to hold locks of many goals
+@transaction.atomic
+def _handle_expired_reservation(now: datetime.datetime) -> bool:
     progress = lock_unfinished(GoalProgress.objects.filter(expires_at__lte=now), skip_locked=True)
     if progress is None:
-        return 0
+        return False
     logger.error(
-        'Goal %s (%s) was not finished in time. Its worker died, or works for too long',
+        'Reservation of goal %s (%s) expired. Its worker died, hangs or lost its connection',
         progress.goal.id, progress.goal.handler,
     )
-    conclude(progress, Failed('Worker died or worked for too long'))
-    return 1
+    conclude(progress, Failed('Worker died or stopped responding'))
+    return True
