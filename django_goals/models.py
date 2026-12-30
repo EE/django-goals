@@ -515,7 +515,15 @@ class AllDone:
         self.message = message
 
 
-type Outcome = AllDone | RetryMeLater
+class Failed:
+    """
+    The attempt failed, like after an exception, but what the method wrote is saved.
+    """
+    def __init__(self, message: str = '') -> None:
+        self.message = message
+
+
+type Outcome = AllDone | RetryMeLater | Failed
 
 
 class Handler(ABC):
@@ -523,7 +531,7 @@ class Handler(ABC):
     A handler with something slow to do. An instance lives for a single attempt to achieve a goal,
     so methods can pass anything between them in attributes. `progress` describes this attempt.
 
-    Handlers without slow parts can be functions, called like prepare().
+    Handlers without slow parts can be functions, which are like finish(), but get the arguments.
     """
     # For work(), instead of GOALS_WORK_TIME_LIMIT_SECONDS. Can be also set by prepare().
     work_time_limit: datetime.timedelta | None = None
@@ -537,7 +545,7 @@ class Handler(ABC):
 
     def prepare(self, *args: Any, **kwargs: Any) -> Outcome | None:
         """
-        Runs in a transaction, with arguments given to schedule(). Read what the work needs.
+        Runs in a read-only transaction, with arguments given to schedule(). Read what the work needs.
         Return an outcome if there is nothing to work on.
         """
 
