@@ -271,7 +271,7 @@ def conclude(progress: GoalProgress, outcome: Outcome) -> None:
         if outcome.precondition_date is not None:
             goal.precondition_date = max(goal.precondition_date, outcome.precondition_date)
         if outcome.precondition_goals is not None:
-            add_precondition_goals(goal, outcome.precondition_goals)
+            add_precondition_goals(goal, outcome.precondition_goals, seen_by_handler=True)
         else:
             wake_up(goal)
     else:

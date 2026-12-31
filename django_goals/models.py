@@ -633,13 +633,14 @@ def schedule(
             listen_goal_progress(goal.id)
         with transaction.atomic():
             goal.save()
-            add_precondition_goals(goal, precondition_goals)
+            add_precondition_goals(goal, precondition_goals, seen_by_handler=False)
     return goal
 
 
-def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal]) -> None:
+def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal], seen_by_handler: bool) -> None:
     """
-    Make the goal wait also for precondition_goals, given as they were seen by whoever decided to wait.
+    Make the goal wait also for precondition_goals.
+    If the handler has seen them, pass them in the state it saw.
     """
     seen_states = {g.id: g.state for g in precondition_goals}
     # Lock and retrieve new precondition goals that aren't already dependencies
@@ -676,11 +677,14 @@ def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal]) -> No
         ),
     )
 
-    # Preconditions that ended before we locked them couldn't wake us up.
+    # Preconditions that already ended won't wake us up.
     ended_states = {GoalState.ACHIEVED}
     if goal.precondition_failure_behavior == PreconditionFailureBehavior.PROCEED:
         ended_states.update(NOT_GOING_TO_HAPPEN_SOON_STATES)
-    if any(g.state in ended_states and g.state != seen_states[g.id] for g in new_precondition_goals):
+    if any(
+        g.state in ended_states and not (seen_by_handler and g.state == seen_states[g.id])
+        for g in new_precondition_goals
+    ):
         wake_up(goal)
 
     goal.refresh_from_db(fields=['waiting_for_not_achieved_count', 'waiting_for_failed_count', 'woken_up'])

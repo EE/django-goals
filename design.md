@@ -92,7 +92,7 @@ A handler that needs more steps should be a few goals, or save its progress and 
 Whether a goal can be pursued is computed from facts, see `READY` and `HOPELESS`:
 how many preconditions aren't achieved, how many failed, and whether something happened that the handler hasn't seen.
 
-The last one, `woken_up`, is for ANY mode, where the goal reacts to a change, and not to a state.
+The last one, `woken_up`, matters only in ANY mode.
 Starting an attempt clears it.
-Whatever the attempt could have missed sets it again, and the goal is pursued once more:
+Whatever the attempt could have missed sets it again:
 a precondition achieved during the work, or a failure of the attempt itself.

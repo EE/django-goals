@@ -98,8 +98,6 @@ def test_unblock_precondition_of_goal_waiting_for_worker(mode: PreconditionsMode
         (PreconditionsMode.ALL, [GoalState.GIVEN_UP, GoalState.WAITING_FOR_DATE], GoalState.NOT_GOING_TO_HAPPEN_SOON),
         (PreconditionsMode.ANY, [GoalState.GIVEN_UP, GoalState.WAITING_FOR_DATE], GoalState.WAITING_FOR_PRECONDITIONS),
         (PreconditionsMode.ANY, [GoalState.GIVEN_UP, GoalState.BLOCKED], GoalState.NOT_GOING_TO_HAPPEN_SOON),
-        # the achieved one doesn't count, because that happened before scheduling, see TODO.md
-        (PreconditionsMode.ANY, [GoalState.GIVEN_UP, GoalState.ACHIEVED], GoalState.NOT_GOING_TO_HAPPEN_SOON),
     ],
 )
 def test_failed_preconditions(mode: PreconditionsMode, states: list[GoalState], expected_state: GoalState) -> None:
@@ -263,22 +261,20 @@ def test_schedule_updates_waiting_for_count(goal: Goal, expected_waiting_for: in
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    'failure_mode',
+    ('states', 'expected_ready'),
     [
-        PreconditionFailureBehavior.PROCEED,
-        PreconditionFailureBehavior.BLOCK,
+        ([GoalState.WAITING_FOR_WORKER, GoalState.WAITING_FOR_WORKER], False),
+        ([GoalState.WAITING_FOR_WORKER, GoalState.ACHIEVED], True),
+        ([GoalState.GIVEN_UP, GoalState.ACHIEVED], True),
     ],
 )
-def test_schedule_any_mode_waits(failure_mode: PreconditionFailureBehavior) -> None:
-    preconds = GoalFactory.create_batch(2, state=GoalState.WAITING_FOR_WORKER)
-    next_goal = schedule(
+def test_schedule_any_mode(states: list[GoalState], expected_ready: bool) -> None:
+    goal = schedule(
         noop,
-        precondition_goals=preconds,
+        precondition_goals=[GoalFactory.create(state=state) for state in states],
         preconditions_mode=PreconditionsMode.ANY,
-        precondition_failure_behavior=failure_mode,
     )
-    assert not is_ready(next_goal)
-    assert next_goal.precondition_goals.count() == 2
+    assert is_ready(goal) == expected_ready
 
 
 @pytest.mark.django_db

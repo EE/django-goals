@@ -5,7 +5,7 @@ It doesn't find deadlocks, because everything happens in one thread.
 import datetime
 from concurrent.futures import Future
 from random import Random
-from typing import Callable
+from typing import Callable, Iterable
 
 import pytest
 from django.core.management import call_command
@@ -26,13 +26,11 @@ from .pursuit import Attempt, handle_expired_reservations, reserve
 @pytest.mark.parametrize('seed', range(100))
 def test_random_events(seed: int) -> None:
     random = Random(seed)
-    for _ in range(5):
-        schedule_goal(random)
     attempts: list[Attempt] = []
     events: list[Callable[[Random, list[Attempt]], object]] = [
-        block_or_unblock, make_transitions, start_attempt, end_attempt,
+        schedule_goal, block_or_unblock, make_transitions, start_attempt, end_attempt,
     ]
-    for _ in range(30):
+    for _ in range(40):
         random.choice(events)(random, attempts)
 
     # Check also when some goals are still worked on, because the others must not wait for them needlessly.
@@ -107,29 +105,19 @@ class Decided(Handler):
         return self.outcome
 
 
-def schedule_goal(random: Random) -> None:
-    mode = random.choice(list(PreconditionsMode))
-    failure_behavior = random.choice(list(PreconditionFailureBehavior))
+def schedule_goal(random: Random, attempts: list[Attempt]) -> None:
     schedule(
         Decided,
-        precondition_goals=choose_preconditions(random, Goal(
-            preconditions_mode=mode,
-            precondition_failure_behavior=failure_behavior,
-        )),
-        preconditions_mode=mode,
-        precondition_failure_behavior=failure_behavior,
+        precondition_goals=choose_preconditions(random, Goal.objects.all()),
+        preconditions_mode=random.choice(list(PreconditionsMode)),
+        precondition_failure_behavior=random.choice(list(PreconditionFailureBehavior)),
         blocked=random.choice([True, False]),
         deadline=timezone.now() + datetime.timedelta(days=random.randint(1, 5)),
     )
 
 
-def choose_preconditions(random: Random, goal: Goal) -> list[Goal]:
-    candidates = [
-        # Only older ones, because goals waiting for each other would never be achieved.
-        candidate for candidate in Goal.objects.filter(created_at__lt=goal.created_at)
-        # ANY mode waits for a change, so it's too late for those. About schedule(), see TODO.md.
-        if goal.preconditions_mode == PreconditionsMode.ALL or not has_ended(goal, candidate)
-    ]
+def choose_preconditions(random: Random, candidates: Iterable[Goal]) -> list[Goal]:
+    candidates = list(candidates)
     return random.sample(candidates, random.randint(0, min(3, len(candidates))))
 
 
@@ -163,7 +151,9 @@ def start_attempt(random: Random, attempts: list[Attempt], may_wait_for_more: bo
     attempt = Attempt(progress)
     assert attempt.prepare()
     assert isinstance(attempt.handler, Decided)
-    more = choose_preconditions(random, goal) if may_wait_for_more else []
+    # Only older ones, because goals waiting for each other would never be achieved.
+    older = Goal.objects.filter(created_at__lt=goal.created_at)
+    more = choose_preconditions(random, older) if may_wait_for_more else []
     attempt.handler.outcome = (
         AllDone() if is_enough(goal, preconditions + more)
         else RetryMeLater(precondition_goals=more)

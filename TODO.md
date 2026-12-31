@@ -26,10 +26,6 @@ Reproduced against 0.7.7. Goals are locked only in `prepare()` and `finish()` no
   except `RetryMeLaterException`, which saves. Removing it would leave a rule without exceptions,
   but it's a public API.
 - Retrying a `GIVEN_UP` goal allows a single attempt, because old failures still count.
-- In ANY mode, a precondition achieved before `schedule()` doesn't make the goal ready,
-  so it waits for another one, or is not going to happen soon if the others failed.
-  README says that any achieved precondition is enough, and the handler hasn't seen this one yet.
-  Setting `woken_up` when scheduling would fix it.
 - Adding preconditions without waiting for locks.
   Like deadline propagation: skip locked preconditions,
   add their dependencies as not counted yet,
