@@ -8,7 +8,6 @@ from typing import Any, Callable, Iterable
 
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models.lookups import GreaterThan
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -64,6 +63,26 @@ class PreconditionFailureBehavior(models.TextChoices):
     PROCEED = 'proceed', _('Proceed with goal execution even if preconditions fail')
 
 
+# The modes are dual: ALL needs every precondition, so one failure is enough to lose hope.
+# ANY needs one precondition, so it loses hope when every one it still waits for failed.
+READY = (
+    models.Q(waiting_for_not_achieved_count__lte=0) |
+    # Failures count like achievements.
+    models.Q(
+        precondition_failure_behavior=PreconditionFailureBehavior.PROCEED,
+        waiting_for_not_achieved_count__lte=models.F('waiting_for_failed_count'),
+    ) |
+    models.Q(preconditions_mode=PreconditionsMode.ANY, woken_up=True)
+)
+HOPELESS = ~READY & models.Q(
+    precondition_failure_behavior=PreconditionFailureBehavior.BLOCK,
+    waiting_for_failed_count__gt=0,
+) & (
+    models.Q(preconditions_mode=PreconditionsMode.ALL) |
+    models.Q(waiting_for_failed_count__gte=models.F('waiting_for_not_achieved_count'))
+)
+
+
 class Goal(models.Model):
     """
     Goal represents a state we want to achieve.
@@ -100,10 +119,6 @@ class Goal(models.Model):
         choices=PreconditionFailureBehavior.choices,
         default=PreconditionFailureBehavior.BLOCK,
     )
-    waiting_for_count = models.IntegerField(
-        default=0,
-        help_text=_('Number of precondition goals that must finish before this goal can be pursued.'),
-    )
     waiting_for_not_achieved_count = models.IntegerField(
         default=0,
         help_text=_('Number of precondition goals that are not achieved yet.'),
@@ -111,6 +126,10 @@ class Goal(models.Model):
     waiting_for_failed_count = models.IntegerField(
         default=0,
         help_text=_('Number of precondition goals that failed.'),
+    )
+    woken_up = models.BooleanField(
+        default=False,
+        help_text=_('Whether something happened that the handler has not seen yet. Matters only in ANY mode.'),
     )
 
     deadline = models.DateTimeField(
@@ -133,30 +152,24 @@ class Goal(models.Model):
                 name='goals_waiting_for_date_idx',
             ),
             models.Index(
-                models.ExpressionWrapper(
-                    models.Q(waiting_for_count__lte=0),
-                    output_field=models.BooleanField(),
-                ),
-                condition=models.Q(state=GoalState.WAITING_FOR_PRECONDITIONS),
-                name='goals_waiting_for_precond_idx',
+                fields=['id'],
+                condition=models.Q(state=GoalState.WAITING_FOR_PRECONDITIONS) & READY,
+                name='goals_ready_idx',
             ),
             models.Index(
                 fields=['deadline'],
                 condition=models.Q(state=GoalState.WAITING_FOR_WORKER),
                 name='goals_waiting_for_worker_idx',
             ),
-            models.Index(  # for blocking goals that are waiting for blocked preconds
-                fields=['waiting_for_failed_count'],
-                condition=models.Q(
-                    state=GoalState.WAITING_FOR_PRECONDITIONS,
-                    precondition_failure_behavior=PreconditionFailureBehavior.BLOCK,
-                ),
-                name='goals_waiting_for_failed_idx',
+            models.Index(
+                fields=['id'],
+                condition=models.Q(state=GoalState.WAITING_FOR_PRECONDITIONS) & HOPELESS,
+                name='goals_hopeless_idx',
             ),
-            models.Index(  # for unblocking goals when preconditions becomes unblocked
-                fields=['waiting_for_failed_count'],
-                condition=models.Q(state=GoalState.NOT_GOING_TO_HAPPEN_SOON),
-                name='goals_unblocking_idx',
+            models.Index(
+                fields=['id'],
+                condition=models.Q(state=GoalState.NOT_GOING_TO_HAPPEN_SOON) & ~HOPELESS,
+                name='goals_hopeful_again_idx',
             ),
             models.Index(  # for propagating deadlines to preconditions
                 fields=['deadline'],
@@ -170,15 +183,6 @@ class Goal(models.Model):
             ),
         ]
         constraints = [
-            models.CheckConstraint(
-                condition=models.Q(
-                    waiting_for_count__lte=1,
-                    preconditions_mode=PreconditionsMode.ANY,
-                ) | models.Q(
-                    preconditions_mode=PreconditionsMode.ALL,
-                ),
-                name='goals_waiting_for_count_any',
-            ),
             models.CheckConstraint(
                 condition=models.Q(precondition_failure_behavior__in=PreconditionFailureBehavior.values),
                 name='goals_precondition_failure_behavior',
@@ -259,8 +263,10 @@ def block_goal(goal_id: uuid.UUID) -> Goal:
     goal = Goal.objects.select_for_update().get(id=goal_id)
     if goal.state not in PROCESSING_STATES:
         raise ValueError(f'Cannot block goal in state {goal.state}')
-    goal.progress.filter(success__isnull=True).delete()
-    mark_as_failed([goal_id], target_state=GoalState.BLOCKED)
+    if goal.state == GoalState.WORKING:
+        goal.progress.filter(success__isnull=True).delete()
+        wake_up(goal)
+    _move([goal_id], GoalState.BLOCKED)
     return goal
 
 
@@ -272,69 +278,61 @@ def unblock_retry_goal(goal_id: uuid.UUID) -> Goal:
     goal = Goal.objects.select_for_update().get(id=goal_id)
     if goal.state not in NOT_GOING_TO_HAPPEN_SOON_STATES:
         raise ValueError(f'Cannot unblock/retry goal in state {goal.state}')
-    _mark_as_unfailed([goal_id])
+    _move([goal_id], GoalState.WAITING_FOR_DATE)
     return goal
 
 
-def mark_as_failed(goal_ids: list[uuid.UUID], target_state: GoalState) -> None:
+def wake_up(goal: Goal) -> None:
     """
-    All goals must be in PROCESSING_STATES, and not reserved, see block_goal().
-    You must be in a transaction and have a lock on the goals.
+    Something happened that the handler doesn't know about, so in ANY mode it should be called again.
+    You must have a lock on the goal.
     """
-    assert target_state in NOT_GOING_TO_HAPPEN_SOON_STATES
-    if not goal_ids:
-        return
-    Goal.objects.filter(id__in=goal_ids).update(state=target_state)
-    _update_dependents(goal_ids, failed_delta=1)
+    Goal.objects.filter(id=goal.id).update(woken_up=True)
 
 
-def _mark_as_unfailed(goal_ids: list[uuid.UUID]) -> None:
+def _move(goal_ids: list[uuid.UUID], state: GoalState) -> None:
     """
-    All goal_ids must be in NOT_GOING_TO_HAPPEN_SOON_STATES.
-    You must be in a transaction and have a lock on the goals.
+    Move goals to one of NOT_GOING_TO_HAPPEN_SOON_STATES, or from there to WAITING_FOR_DATE.
+    You must be in a transaction and have a lock on the goals, and they must not be reserved.
     """
-    if not goal_ids:
-        return
-    Goal.objects.filter(id__in=goal_ids).update(state=GoalState.WAITING_FOR_DATE)
-    _update_dependents(goal_ids, failed_delta=-1)
+    if goal_ids:
+        Goal.objects.filter(id__in=goal_ids).update(state=state)
+        tell_dependents(goal_ids, state)
 
 
-def _update_dependents(goal_ids: list[uuid.UUID], failed_delta: int) -> None:
+def tell_dependents(goal_ids: list[uuid.UUID], state: GoalState) -> None:
     """
-    Update counters of goals depending on goal_ids,
-    which just failed (failed_delta=1) or stopped failing (failed_delta=-1).
+    Tell goals depending on goal_ids that these were achieved, failed, or start over after a failure.
+    You must be in a transaction and have a lock on goal_ids.
     """
-    # In PROCEED precond mode, failed preconditions are treated like achieved.
-    # ANY mode keeps a wake-up it got - its handler copes with unmet preconditions anyway.
-    proceed = models.Q(precondition_failure_behavior=PreconditionFailureBehavior.PROCEED)
-    if failed_delta < 0:
-        proceed &= models.Q(preconditions_mode=PreconditionsMode.ALL)
-
-    # Group dependents by how many of goal_ids they depend on - usually all by one.
-    dependencies = GoalDependency.objects.filter(
-        precondition_goal__in=goal_ids,
-    ).values('dependent_goal').annotate(count=models.Count('*'))
-    for count in dependencies.values_list('count', flat=True).distinct():
-        delta = failed_delta * count
-        waiting_for_count = models.Case(
-            models.When(proceed, then=models.F('waiting_for_count') - delta),
-            default=models.F('waiting_for_count'),
+    dependencies = GoalDependency.objects.filter(precondition_goal__in=goal_ids)
+    dependents = Goal.objects.filter(id__in=dependencies.values('dependent_goal'))
+    how_many = models.Subquery(
+        dependencies.filter(
+            dependent_goal=models.OuterRef('id'),
+        ).values('dependent_goal').annotate(count=models.Count('*')).values('count'),
+    )
+    if state == GoalState.ACHIEVED:
+        dependents.update(
+            waiting_for_not_achieved_count=models.F('waiting_for_not_achieved_count') - how_many,
+            woken_up=True,
         )
-        Goal.objects.filter(
-            id__in=dependencies.filter(count=count).values('dependent_goal'),
-        ).update(
-            waiting_for_failed_count=models.F('waiting_for_failed_count') + delta,
-            waiting_for_count=waiting_for_count,
-            # A goal let go by failed preconditions waits for them again when they recover.
-            state=models.Case(
-                models.When(
-                    GreaterThan(waiting_for_count, 0),
-                    state=GoalState.WAITING_FOR_WORKER,
-                    then=models.Value(GoalState.WAITING_FOR_PRECONDITIONS),
-                ),
-                default=models.F('state'),
+    elif state in NOT_GOING_TO_HAPPEN_SOON_STATES:
+        dependents.update(
+            waiting_for_failed_count=models.F('waiting_for_failed_count') + how_many,
+            woken_up=models.Case(
+                models.When(precondition_failure_behavior=PreconditionFailureBehavior.PROCEED, then=True),
+                default=models.F('woken_up'),
             ),
         )
+    else:
+        dependents.update(
+            waiting_for_failed_count=models.F('waiting_for_failed_count') - how_many,
+        )
+        # Those let go by the failure wait again.
+        dependents.filter(
+            state=GoalState.WAITING_FOR_WORKER,
+        ).exclude(READY).update(state=GoalState.WAITING_FOR_PRECONDITIONS)
 
 
 @transaction.atomic
@@ -357,37 +355,27 @@ def handle_waiting_for_preconditions() -> int:
     Transition goals that are waiting for precondition goals to be achieved
     and all (or any, depending on mode) preconditions are achieved.
     """
-    ids = _lock(Goal.objects.filter(
-        state=GoalState.WAITING_FOR_PRECONDITIONS,
-        waiting_for_count__lte=0,
-    ))
+    ids = _lock(Goal.objects.filter(READY, state=GoalState.WAITING_FOR_PRECONDITIONS))
     return Goal.objects.filter(id__in=ids).update(state=GoalState.WAITING_FOR_WORKER)
 
 
 @transaction.atomic
 def handle_waiting_for_failed_preconditions() -> int:
     """
-    if a goal is waiting for preconditions that are failed, it's not going to happen soon
+    If too many preconditions of a goal failed, it's not going to happen soon.
     """
-    ids = _lock(Goal.objects.filter(
-        state=GoalState.WAITING_FOR_PRECONDITIONS,
-        precondition_failure_behavior=PreconditionFailureBehavior.BLOCK,
-        waiting_for_failed_count__gt=0,
-    ))
-    mark_as_failed(ids, target_state=GoalState.NOT_GOING_TO_HAPPEN_SOON)
+    ids = _lock(Goal.objects.filter(HOPELESS, state=GoalState.WAITING_FOR_PRECONDITIONS))
+    _move(ids, GoalState.NOT_GOING_TO_HAPPEN_SOON)
     return len(ids)
 
 
 @transaction.atomic
 def handle_unblocked_goals() -> int:
     """
-    Transition goals that have no failed preconditions, yet are marked as not going to happen soon.
+    Transition goals marked as not going to happen soon, whose preconditions give hope again.
     """
-    ids = _lock(Goal.objects.filter(
-        state=GoalState.NOT_GOING_TO_HAPPEN_SOON,
-        waiting_for_failed_count__lte=0,
-    ))
-    _mark_as_unfailed(ids)
+    ids = _lock(Goal.objects.filter(~HOPELESS, state=GoalState.NOT_GOING_TO_HAPPEN_SOON))
+    _move(ids, GoalState.WAITING_FOR_DATE)
     return len(ids)
 
 
@@ -649,45 +637,25 @@ def schedule(
     return goal
 
 
-def get_waiting_for_count(goal: Goal, not_achieved_count: int, failed_count: int) -> int:
+def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal]) -> None:
     """
-    waiting_for_count of a goal that starts waiting now.
+    Make the goal wait also for precondition_goals, given as they were seen by whoever decided to wait.
     """
-    count = not_achieved_count
-    if goal.precondition_failure_behavior == PreconditionFailureBehavior.PROCEED:
-        # in PROCEED precond mode, failed preconditions are treated like achieved
-        count -= failed_count
-    if goal.preconditions_mode == PreconditionsMode.ANY:
-        # in ANY mode we wait for any one of them
-        count = min(count, 1)
-    return count
-
-
-def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal] | None, woken_up: bool = False) -> None:
-    """
-    Make the goal wait for precondition_goals.
-    woken_up means that one of preconditions it already has was achieved after the handler was called.
-    """
-    if precondition_goals is None:
-        # retry immediately
-        goal.waiting_for_count = 0
-        goal.save(update_fields=[
-            'waiting_for_count',
-        ])
-        return
-
+    seen_states = {g.id: g.state for g in precondition_goals}
     # Lock and retrieve new precondition goals that aren't already dependencies
     # This locking is critical to prevent a race condition where:
     # 1. We check a precondition goal's state (not achieved)
     # 2. Before we create the dependency, that precondition becomes achieved
-    # 3. The achievement event can't decrease our waiting_for_count because the dependency doesn't exist yet
-    # 4. We set waiting_for_count=1 based on step 1's observation
-    # 5. Result: waiting_for_count stays at 1 forever, never reaching zero
+    # 3. The achievement event can't decrease our counter because the dependency doesn't exist yet
+    # 4. We count it as not achieved based on step 1's observation
+    # 5. Result: the counter never reaches zero
     new_precondition_goals = list(Goal.objects.filter(
-        id__in=[g.id for g in precondition_goals],
+        id__in=seen_states,
     ).exclude(
         dependent_goals=goal,
     ).select_for_update(no_key=True))
+    if not new_precondition_goals:
+        return
 
     # add to our preconditions
     goal.precondition_goals.add(*new_precondition_goals)
@@ -698,40 +666,21 @@ def add_precondition_goals(goal: Goal, precondition_goals: Iterable[Goal] | None
         precondition_goal__in=new_precondition_goals,
     ).update(deadline_propagated=False)
 
-    # update waiting-for counters
-    for precondition_goal in new_precondition_goals:
-        if precondition_goal.state != GoalState.ACHIEVED:
-            goal.waiting_for_not_achieved_count += 1
-        if precondition_goal.state in NOT_GOING_TO_HAPPEN_SOON_STATES:
-            goal.waiting_for_failed_count += 1
-
-    goal.waiting_for_count = get_waiting_for_count(
-        goal, goal.waiting_for_not_achieved_count, goal.waiting_for_failed_count,
+    # In the database, because what the handler did could have changed them there.
+    Goal.objects.filter(id=goal.id).update(
+        waiting_for_not_achieved_count=models.F('waiting_for_not_achieved_count') + sum(
+            g.state != GoalState.ACHIEVED for g in new_precondition_goals
+        ),
+        waiting_for_failed_count=models.F('waiting_for_failed_count') + sum(
+            g.state in NOT_GOING_TO_HAPPEN_SOON_STATES for g in new_precondition_goals
+        ),
     )
 
-    if goal.preconditions_mode == PreconditionsMode.ANY:
-        if woken_up:
-            goal.waiting_for_count = 0
-        # Detect the case where some precondition completed in the span between
-        # handler checked the preconditions and we locked them.
-        # We assume that precondition_goals contain the version checked by the handler.
-        # This is releavnt only for ANY precond mode - because we are interested in act of
-        # precond becoming achieved, not the final state like in ALL mode.
-        orig_preconds_by_id = {g.id: g for g in precondition_goals}
-        for precondition_goal in new_precondition_goals:
-            orig_goal = orig_preconds_by_id[precondition_goal.id]
-            if (
-                orig_goal.state != GoalState.ACHIEVED and
-                precondition_goal.state == GoalState.ACHIEVED
-            ) or (
-                goal.precondition_failure_behavior == PreconditionFailureBehavior.PROCEED and
-                orig_goal.state not in NOT_GOING_TO_HAPPEN_SOON_STATES and
-                precondition_goal.state in NOT_GOING_TO_HAPPEN_SOON_STATES
-            ):
-                goal.waiting_for_count = 0
+    # Preconditions that ended before we locked them couldn't wake us up.
+    ended_states = {GoalState.ACHIEVED}
+    if goal.precondition_failure_behavior == PreconditionFailureBehavior.PROCEED:
+        ended_states.update(NOT_GOING_TO_HAPPEN_SOON_STATES)
+    if any(g.state in ended_states and g.state != seen_states[g.id] for g in new_precondition_goals):
+        wake_up(goal)
 
-    goal.save(update_fields=[
-        'waiting_for_count',
-        'waiting_for_not_achieved_count',
-        'waiting_for_failed_count',
-    ])
+    goal.refresh_from_db(fields=['waiting_for_not_achieved_count', 'waiting_for_failed_count', 'woken_up'])

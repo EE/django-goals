@@ -205,13 +205,13 @@ In ANY mode, there can be a situation when a goal's handler will be invoked whil
    - When handler returns `RetryMeLater()` with no precondition goals (`precondition_goals=[]`), the system will:
      - Retry immediately if all existing preconditions are achieved
      - Wait for any not-achieved precondition otherwise
-   - When handler returns `RetryMeLater(precondition_goals=None)`, the goal will retry immediately, regardless of preconditions' state
+   - When handler returns `RetryMeLater(precondition_goals=None)`, the goal will retry immediately, regardless of preconditions' state. ALL mode ignores the `None`, and still waits for all of them
 
 See `example_app/partition_sort.py` for a quicksort-like workflow built on ANY mode.
 
 ### Precondition Failure Behavior
 
-By default (`PreconditionFailureBehavior.BLOCK`), when a precondition goal fails, the dependent goal transitions to `NOT_GOING_TO_HAPPEN_SOON` and is not pursued - failure propagates down the dependency graph, and retrying the failed goal unblocks dependents again. With `precondition_failure_behavior=PreconditionFailureBehavior.PROCEED`, failed preconditions are treated like achieved ones: the goal is pursued once every precondition has either succeeded or failed, and the handler can inspect them and decide what to do.
+By default (`PreconditionFailureBehavior.BLOCK`), when a precondition goal fails, the dependent goal transitions to `NOT_GOING_TO_HAPPEN_SOON` and is not pursued - failure propagates down the dependency graph, and retrying the failed goal unblocks dependents again. In ANY mode, this happens only when all preconditions the goal still waits for failed. With `precondition_failure_behavior=PreconditionFailureBehavior.PROCEED`, failed preconditions are treated like achieved ones: in ALL mode, the goal is pursued once every precondition has either succeeded or failed, and in ANY mode once one of them has. The handler can inspect them and decide what to do.
 
 ### Running Workers
 

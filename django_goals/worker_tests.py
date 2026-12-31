@@ -88,7 +88,6 @@ def test_stop_during_work(stop_timeout_seconds: float, expected_state: GoalState
     worker(stop_event=StopWorker.stop_event, stop_timeout_seconds=stop_timeout_seconds, poll_seconds=0.05)
     goal.refresh_from_db()
     assert goal.state == expected_state
-    assert goal.waiting_for_count == 0
     progress = goal.progress.get()
     assert progress.success
     assert progress.message == expected_message

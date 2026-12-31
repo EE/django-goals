@@ -87,7 +87,12 @@ A handler that needs more steps should be a few goals, or save its progress and 
 - Data read in `prepare()` can be stale in `finish()`.
 - A slow transaction, or one waiting for a lock, stops the whole process. Other processes go on.
 
-## Preconditions in ANY mode
+## Preconditions
 
-A precondition can be achieved after the handler checked it, because the goal isn't locked during the work.
-So `waiting_for_count` is compared with the one from the reservation, and the goal is pursued again if it went down.
+Whether a goal can be pursued is computed from facts, see `READY` and `HOPELESS`:
+how many preconditions aren't achieved, how many failed, and whether something happened that the handler hasn't seen.
+
+The last one, `woken_up`, is for ANY mode, where the goal reacts to a change, and not to a state.
+Starting an attempt clears it.
+Whatever the attempt could have missed sets it again, and the goal is pursued once more:
+a precondition achieved during the work, or a failure of the attempt itself.

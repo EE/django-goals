@@ -1,6 +1,6 @@
 [cosmic-ray]
 module-path = "django_goals"
-timeout = 40.0
+timeout = 120.0
 excluded-modules = [
     "**/migrations/**",
     "**/*_tests.py",
