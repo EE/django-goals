@@ -2,7 +2,7 @@ from typing import Iterable
 
 import factory
 
-from .models import Goal, GoalProgress
+from .models import READY, Goal, GoalProgress
 
 
 class GoalFactory(factory.django.DjangoModelFactory[Goal]):
@@ -25,3 +25,7 @@ class GoalProgressFactory(factory.django.DjangoModelFactory[GoalProgress]):
 
     goal = factory.SubFactory(GoalFactory)  # type: ignore
     success = True
+
+
+def is_ready(goal: Goal) -> bool:
+    return Goal.objects.filter(READY, id=goal.id).exists()

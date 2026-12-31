@@ -3,7 +3,7 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import NoReturn
 from unittest import mock
 
@@ -12,12 +12,12 @@ import pytest
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 
-from .factories import GoalFactory
+from .factories import GoalFactory, is_ready
 from .models import (
     AllDone, AnyHandler, Failed, Goal, GoalProgress, GoalState, Handler,
     Outcome, PreconditionFailureBehavior, PreconditionsMode, RetryMeLater,
     RetryMeLaterException, block_goal, handle_waiting_for_preconditions,
-    schedule,
+    schedule, unblock_retry_goal,
 )
 from .pursuit import (
     Attempt, handle_expired_reservations, lock_unfinished, renew_reservations,
@@ -51,7 +51,7 @@ def test_reserve_only_waiting_for_worker(goal: Goal) -> None:
 }], indirect=True)
 def test_pursue_success(goal: Goal) -> None:
     dependent_goal = GoalFactory.create(
-        waiting_for_count=42,
+        waiting_for_not_achieved_count=42,
         precondition_goals=[goal],
     )
 
@@ -72,7 +72,7 @@ def test_pursue_success(goal: Goal) -> None:
 
     # dependent goal is updated
     dependent_goal.refresh_from_db()
-    assert dependent_goal.waiting_for_count == 41
+    assert dependent_goal.waiting_for_not_achieved_count == 41
 
 
 @pytest.mark.django_db
@@ -99,7 +99,6 @@ def test_pursue_failure(goal: Goal) -> None:
 @pytest.mark.parametrize('goal', [{
     'state': GoalState.WAITING_FOR_WORKER,
     'handler': 'os.path.join',
-    'waiting_for_count': 0,
 }], indirect=True)
 def test_pursue_retry(goal: Goal) -> None:
     other_goals = GoalFactory.create_batch(2, state=GoalState.WAITING_FOR_WORKER)
@@ -116,7 +115,7 @@ def test_pursue_retry(goal: Goal) -> None:
     assert goal.state == GoalState.WAITING_FOR_DATE
     assert goal.precondition_date == precondition_date
     assert set(goal.precondition_goals.all()) == set(other_goals + failed_goals)
-    assert goal.waiting_for_count == 3
+    assert goal.waiting_for_not_achieved_count == 3
     assert goal.waiting_for_failed_count == 1
 
     progress = goal.progress.get()
@@ -127,7 +126,6 @@ def test_pursue_retry(goal: Goal) -> None:
 @pytest.mark.parametrize('goal', [{
     'state': GoalState.WAITING_FOR_WORKER,
     'handler': 'os.path.join',
-    'waiting_for_count': 0,
 }], indirect=True)
 @pytest.mark.parametrize('already_present', [True, False])
 def test_pursue_retry_precond_already_present(goal: Goal, already_present: bool) -> None:
@@ -143,7 +141,7 @@ def test_pursue_retry_precond_already_present(goal: Goal, already_present: bool)
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
     assert goal.precondition_goals.get() == precondition_goal
-    assert goal.waiting_for_count == 0
+    assert is_ready(goal)
 
 
 @pytest.mark.django_db
@@ -174,19 +172,19 @@ def test_pursue_retry_by_exception(goal: Goal) -> None:
     'state': GoalState.WAITING_FOR_WORKER,
     'handler': 'os.path.join',
     'preconditions_mode': PreconditionsMode.ANY,
-    'waiting_for_count': 0,
+    'woken_up': True,
     'waiting_for_not_achieved_count': 1,
 }], indirect=True)
 @pytest.mark.parametrize(
-    ('precondition_goals', 'expected_waiting_for_count'),
+    ('precondition_goals', 'expected_ready'),
     [
-        ([], 1),
-        (None, 0),  # means "retry immediately"
+        ([], False),
+        (None, True),  # means "retry immediately"
     ],
 )
-def test_pursue_any_mode_retry(goal: Goal, precondition_goals: list[Goal] | None, expected_waiting_for_count: int) -> None:
+def test_pursue_any_mode_retry(goal: Goal, precondition_goals: list[Goal] | None, expected_ready: bool) -> None:
     """
-    In ANY preconditions mode, we should increment waiting_for_count
+    In ANY preconditions mode, we should wait
     even if RetryMeLater does not contain any new goals.
     """
     achieved_precond = GoalFactory.create(state=GoalState.ACHIEVED)
@@ -199,19 +197,19 @@ def test_pursue_any_mode_retry(goal: Goal, precondition_goals: list[Goal] | None
 
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
-    assert goal.waiting_for_count == expected_waiting_for_count
+    assert is_ready(goal) == expected_ready
     assert goal.waiting_for_not_achieved_count == 1
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    ('precond_state', 'expected_waiting_for_count'),
+    ('precond_state', 'expected_ready'),
     [
-        (GoalState.ACHIEVED, 0),
-        (GoalState.WAITING_FOR_DATE, 1),
+        (GoalState.ACHIEVED, True),
+        (GoalState.WAITING_FOR_DATE, False),
     ],
 )
-def test_pursue_any_mode_retry_without_goals(precond_state: GoalState, expected_waiting_for_count: int) -> None:
+def test_pursue_any_mode_retry_without_goals(precond_state: GoalState, expected_ready: bool) -> None:
     """
     In ANY mode, retry with precondition_goals=[] should wait for any not-achieved precondition.
     If all preconditions are achieved, we retry immediately.
@@ -221,7 +219,7 @@ def test_pursue_any_mode_retry_without_goals(precond_state: GoalState, expected_
         state=GoalState.WAITING_FOR_WORKER,
         handler='os.path.join',
         preconditions_mode=PreconditionsMode.ANY,
-        waiting_for_count=0,
+        woken_up=True,
         waiting_for_not_achieved_count=1 if precond_state == GoalState.WAITING_FOR_DATE else 0,
     )
     goal.precondition_goals.add(precond)
@@ -232,7 +230,7 @@ def test_pursue_any_mode_retry_without_goals(precond_state: GoalState, expected_
 
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
-    assert goal.waiting_for_count == expected_waiting_for_count
+    assert is_ready(goal) == expected_ready
 
 
 @pytest.mark.django_db
@@ -240,7 +238,7 @@ def test_pursue_any_mode_retry_without_goals(precond_state: GoalState, expected_
     'state': GoalState.WAITING_FOR_WORKER,
     'handler': 'os.path.join',
     'preconditions_mode': PreconditionsMode.ANY,
-    'waiting_for_count': 0,
+    'woken_up': True,
     'waiting_for_not_achieved_count': 1,
 }], indirect=True)
 def test_pursue_any_mode_all_done(goal: Goal) -> None:
@@ -257,7 +255,6 @@ def test_pursue_any_mode_all_done(goal: Goal) -> None:
 
     goal.refresh_from_db()
     assert goal.state == GoalState.ACHIEVED
-    assert goal.waiting_for_count == 0
     assert goal.waiting_for_not_achieved_count == 1
 
 
@@ -266,17 +263,17 @@ def test_pursue_any_mode_all_done(goal: Goal) -> None:
     'state': GoalState.WAITING_FOR_WORKER,
     'handler': 'os.path.join',
     'preconditions_mode': PreconditionsMode.ANY,
-    'waiting_for_count': 0,
+    'woken_up': True,
     'waiting_for_not_achieved_count': 1,
 }], indirect=True)
 @pytest.mark.parametrize(
-    ('local_precond_state', 'expected_waiting_for_count'),
+    ('local_precond_state', 'expected_ready'),
     [
-        (GoalState.ACHIEVED, 1),
-        (GoalState.WAITING_FOR_DATE, 0),
+        (GoalState.ACHIEVED, False),
+        (GoalState.WAITING_FOR_DATE, True),
     ],
 )
-def test_pursue_any_mode_retry_with_stale_goal_state(goal: Goal, local_precond_state: GoalState, expected_waiting_for_count: int) -> None:
+def test_pursue_any_mode_retry_with_stale_goal_state(goal: Goal, local_precond_state: GoalState, expected_ready: bool) -> None:
     """
     In ANY preconditions mode, we retry immediately if the precondition goal was achieved during handler execution.
     """
@@ -292,7 +289,7 @@ def test_pursue_any_mode_retry_with_stale_goal_state(goal: Goal, local_precond_s
 
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
-    assert goal.waiting_for_count == expected_waiting_for_count
+    assert is_ready(goal) == expected_ready
     assert goal.waiting_for_not_achieved_count == 1
 
 
@@ -316,7 +313,7 @@ def test_pursue_retry_after_failed_precond() -> None:
 
     goal.refresh_from_db()
     assert goal.state == GoalState.WAITING_FOR_DATE
-    assert goal.waiting_for_count == 1
+    assert not is_ready(goal)
     assert goal.waiting_for_failed_count == 1
 
 
@@ -347,19 +344,17 @@ def test_pursue_max_progress_exceeded(goal: Goal, settings: object) -> None:
     [
         ({
             'state': GoalState.WAITING_FOR_PRECONDITIONS,
-            'waiting_for_count': 0,
         }, GoalState.WAITING_FOR_WORKER),
         ({
             'state': GoalState.WAITING_FOR_PRECONDITIONS,
-            'waiting_for_count': 1,
+            'waiting_for_not_achieved_count': 1,
         }, GoalState.WAITING_FOR_PRECONDITIONS),
         ({
             'state': GoalState.WAITING_FOR_PRECONDITIONS,
-            'waiting_for_count': -1,
+            'waiting_for_not_achieved_count': -1,
         }, GoalState.WAITING_FOR_WORKER),
         ({
             'state': GoalState.WAITING_FOR_DATE,
-            'waiting_for_count': 0,
         }, GoalState.WAITING_FOR_DATE),
     ],
     indirect=['goal'],
@@ -709,7 +704,7 @@ def test_precondition_achieved_during_work(mode: PreconditionsMode) -> None:
         state=GoalState.WAITING_FOR_WORKER,
         handler=f'{__name__}.RetryInFinish',
         preconditions_mode=mode,
-        waiting_for_count=0,
+        woken_up=True,
         waiting_for_not_achieved_count=2,
         precondition_goals=[achieved_meanwhile, waiting],
     )
@@ -722,7 +717,7 @@ def test_precondition_achieved_during_work(mode: PreconditionsMode) -> None:
     finish(attempt)
     goal.refresh_from_db()
     assert goal.waiting_for_not_achieved_count == 1
-    assert goal.waiting_for_count == (0 if mode == PreconditionsMode.ANY else 1)
+    assert is_ready(goal) == (mode == PreconditionsMode.ANY)
 
 
 @pytest.mark.django_db
@@ -847,6 +842,7 @@ def test_no_false_alarms(caplog: pytest.LogCaptureFixture) -> None:
         state=GoalState.WAITING_FOR_WORKER,
         handler=f'{__name__}.Double',
         preconditions_mode=PreconditionsMode.ANY,
+        woken_up=True,
         waiting_for_not_achieved_count=1,
         precondition_goals=[precondition_goal],
     )
@@ -879,3 +875,84 @@ def test_progress_finished_when_waiting_for_lock() -> None:
         assert lock_unfinished(GoalProgress.objects.all(), skip_locked=True) is None
         assert lock_unfinished(GoalProgress.objects.all()) is None
     thread.join()
+
+
+@pytest.mark.django_db
+def test_handler_retries_failed_precondition() -> None:
+    """
+    It changes counters of the goal being pursued, so they must not be overwritten by those from before.
+    """
+    precond = GoalFactory.create(state=GoalState.GIVEN_UP)
+    goal = schedule(
+        'os.path.join',
+        precondition_goals=[precond],
+        precondition_failure_behavior=PreconditionFailureBehavior.PROCEED,
+    )
+    handle_waiting_for_preconditions()
+
+    def retry_precond(goal: Goal) -> RetryMeLater:
+        unblock_retry_goal(precond.id)
+        return RetryMeLater()
+
+    with mock.patch('os.path.join', retry_precond):
+        worker(max_progress_count=1)
+
+    goal.refresh_from_db()
+    assert not is_ready(goal)
+    assert goal.waiting_for_not_achieved_count == 1
+    assert goal.waiting_for_failed_count == 0
+
+
+@pytest.mark.django_db
+def test_failed_precondition_retried_during_work() -> None:
+    """
+    In ALL mode, a goal given back waits for it like a goal that nobody picked yet.
+    """
+    precond = GoalFactory.create(state=GoalState.GIVEN_UP)
+    goal = schedule(
+        Double,
+        precondition_goals=[precond],
+        precondition_failure_behavior=PreconditionFailureBehavior.PROCEED,
+    )
+    handle_waiting_for_preconditions()
+    attempt = start_working()
+    unblock_retry_goal(precond.id)
+    attempt.give_back()
+    goal.refresh_from_db()
+    assert goal.state == GoalState.WAITING_FOR_DATE
+    assert not is_ready(goal)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('ending', ['expire', 'fail', 'block'])
+def test_wake_up_is_not_lost(ending: str) -> None:
+    """
+    An attempt that didn't get to its end has not dealt with what woke the goal up.
+    """
+    achieved, waiting = GoalFactory.create_batch(2, state=GoalState.WAITING_FOR_DATE)
+    goal = GoalFactory.create(
+        state=GoalState.WAITING_FOR_WORKER,
+        handler=f'{__name__}.Double',
+        preconditions_mode=PreconditionsMode.ANY,
+        woken_up=True,
+        waiting_for_not_achieved_count=1,
+        precondition_goals=[achieved, waiting],
+    )
+    attempt = start_working()
+    assert not is_ready(goal)
+    if ending == 'expire':
+        handle_expired_reservations(timezone.now() + datetime.timedelta(days=1))
+    elif ending == 'fail':
+        attempt.finish(failed_work())
+    else:
+        block_goal(goal.id)
+        unblock_retry_goal(goal.id)
+    goal.refresh_from_db()
+    assert goal.state == GoalState.WAITING_FOR_DATE
+    assert is_ready(goal)
+
+
+def failed_work() -> Future[Handler]:
+    work: Future[Handler] = Future()
+    work.set_exception(ValueError())
+    return work

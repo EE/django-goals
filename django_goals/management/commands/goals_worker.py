@@ -12,6 +12,7 @@ from datetime import timedelta
 from typing import Any, Callable, Iterator, NoReturn
 
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 
 from django_goals.worker import Lane, WorkHangs, worker
 
@@ -103,7 +104,12 @@ def parse_lane(spec: str) -> Lane:
         'd': 'days',
         'w': 'weeks',
     }
-    return Lane(int(count), timedelta(**{units[unit]: int(value)}))
+    try:
+        horizon = timedelta(**{units[unit]: int(value)})
+        timezone.now() + horizon  # That's what the worker does with it.
+    except OverflowError as e:
+        raise ArgumentTypeError(f"The horizon in '{spec}' is too long, use 'none' instead") from e
+    return Lane(int(count), horizon)
 
 
 @contextlib.contextmanager

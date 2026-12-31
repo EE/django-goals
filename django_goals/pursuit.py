@@ -27,10 +27,9 @@ from django.utils.module_loading import import_string
 
 from .middleware import middleware
 from .models import (
-    AllDone, Failed, Goal, GoalProgress, GoalState, Handler, Outcome,
-    PreconditionFailureBehavior, PreconditionsMode, RetryMeLater,
-    RetryMeLaterException, add_precondition_goals, current_goal,
-    mark_as_failed,
+    READY, AllDone, Failed, Goal, GoalProgress, GoalState, Handler, Outcome,
+    RetryMeLater, RetryMeLaterException, add_precondition_goals, current_goal,
+    tell_dependents, wake_up,
 )
 from .notifications import notify_goal_progress
 
@@ -51,15 +50,19 @@ def reserve(deadline_horizon: datetime.timedelta | None = None) -> GoalProgress 
     Reserve a goal waiting for a worker, if there is one. The caller must make an Attempt right away.
     """
     now = timezone.now()
-    qs = Goal.objects.filter(state=GoalState.WAITING_FOR_WORKER).order_by('deadline')
+    qs = Goal.objects.filter(state=GoalState.WAITING_FOR_WORKER).order_by('deadline').annotate(
+        is_ready=models.ExpressionWrapper(READY, output_field=models.BooleanField()),
+    )
     if deadline_horizon is not None:
         qs = qs.filter(deadline__lte=now + deadline_horizon)
     goal = qs.select_for_update(skip_locked=True, no_key=True).first()
     if goal is None:
         return None
-    check_consistency(goal)
+    if not goal.is_ready or goal.precondition_date > now:
+        logger.warning('Bug in goal %s. It should be still waiting, but we are going to pursue it', goal.id)
     goal.state = GoalState.WORKING
-    goal.save(update_fields=['state'])
+    goal.woken_up = False  # The handler will see everything that happened so far.
+    goal.save(update_fields=['state', 'woken_up'])
     return goal.progress.create(success=None, expires_at=now + get_reservation_time())
 
 
@@ -171,10 +174,6 @@ class Attempt:
         outcome = self.context.run(method, progress)
         if outcome is None:
             return True
-        if isinstance(outcome, RetryMeLater):
-            # Was a precondition achieved during the attempt? Possibly after the handler checked it.
-            woken_up = progress.goal.waiting_for_count < self.progress.goal.waiting_for_count
-            add_precondition_goals(progress.goal, outcome.precondition_goals, woken_up)
         conclude(progress, outcome)
         self.progress = progress
         return False
@@ -252,28 +251,6 @@ def warn_if_slow(goal: Goal) -> Iterator[None]:
         )
 
 
-def check_consistency(goal: Goal) -> None:
-    if timezone.now() < goal.precondition_date:
-        logger.warning('Precondition date bug in goal %s. Precondition date is in the future', goal.id)
-    if (
-        goal.preconditions_mode == PreconditionsMode.ALL and
-        goal.waiting_for_count != 0
-    ):
-        logger.warning('Waiting-for bug in goal %s. Expected 0, got %s', goal.id, goal.waiting_for_count)
-    if (
-        goal.preconditions_mode == PreconditionsMode.ANY and
-        goal.waiting_for_count > 0
-    ):
-        logger.warning('Waiting-for (ANY mode) bug in goal %s. Expected 0 or less, got %s', goal.id, goal.waiting_for_count)
-    if goal.waiting_for_failed_count < 0:
-        logger.warning('Waiting-for-failed bug in goal %s. Expected 0 or more, got %s', goal.id, goal.waiting_for_failed_count)
-    if (
-        goal.precondition_failure_behavior == PreconditionFailureBehavior.BLOCK and
-        goal.waiting_for_failed_count != 0
-    ):
-        logger.warning('Waiting-for-failed (BLOCK mode) bug in goal %s. Expected 0, got %s', goal.id, goal.waiting_for_failed_count)
-
-
 def conclude(progress: GoalProgress, outcome: Outcome) -> None:
     """
     Finish an attempt and move the goal to its next state.
@@ -293,8 +270,13 @@ def conclude(progress: GoalProgress, outcome: Outcome) -> None:
         logger.info('Goal %s needs to be retried later. Message: %s', goal.id, outcome.message)
         if outcome.precondition_date is not None:
             goal.precondition_date = max(goal.precondition_date, outcome.precondition_date)
+        if outcome.precondition_goals is not None:
+            add_precondition_goals(goal, outcome.precondition_goals, seen_by_handler=True)
+        else:
+            wake_up(goal)
     else:
         logger.info('Attempt to achieve goal %s failed. Message: %s', goal.id, outcome.message)
+        wake_up(goal)  # What the handler has seen is lost.
         retry_strategy = import_string(getattr(
             settings, 'GOALS_RETRY_STRATEGY', 'django_goals.retries.exponential_backoff',
         ))
@@ -315,16 +297,8 @@ def conclude(progress: GoalProgress, outcome: Outcome) -> None:
 
     goal.save(update_fields=['state', 'precondition_date'])
 
-    # update waiting-for counters in dependent goals
-    if goal.state == GoalState.ACHIEVED:
-        Goal.objects.filter(
-            precondition_goals=goal,
-        ).update(
-            waiting_for_count=models.F('waiting_for_count') - 1,
-            waiting_for_not_achieved_count=models.F('waiting_for_not_achieved_count') - 1,
-        )
-    elif goal.state == GoalState.GIVEN_UP:
-        mark_as_failed([goal.id], target_state=GoalState.GIVEN_UP)
+    if goal.state != GoalState.WAITING_FOR_DATE:
+        tell_dependents([goal.id], goal.state)
 
     notify_goal_progress(goal.id, goal.state)
 
