@@ -61,7 +61,7 @@ def test_max_progress_count(handler: AnyHandler) -> None:
     assert GoalProgress.objects.count() == 5
 
 
-@pytest.mark.parametrize('spec', ['0', '-1', 'x', '1:', '1:5', '1:5y'])
+@pytest.mark.parametrize('spec', ['0', '-1', 'x', '1:', '1:5', '1:5y', '1:999999w', '1:9999999999w'])
 def test_wrong_threads(spec: str) -> None:
     with pytest.raises(CommandError):
         call_command('goals_worker', f'--threads={spec}')
